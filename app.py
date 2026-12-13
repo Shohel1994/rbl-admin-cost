@@ -4,6 +4,8 @@ import pandas as pd
 import streamlit as st
 from supabase import create_client
 from streamlit_js_eval import streamlit_js_eval
+import openpyxl
+from openpyxl.styles import Font, PatternFill
 
 st.set_page_config(page_title="RBL Admin Cost", page_icon="🧾", layout="wide")
 TYPES = ["Buyer", "QC", "Auditor", "Visitor", "GO Staff", "Office Staff", "Guest House Staff", "Driver", "Cook"]
@@ -227,10 +229,289 @@ def master_page():
             except Exception as e:
                 st.error(f"Not added (it may already exist): {e}")
 
+GH = {"101", "102", "301", "302", "303", "304", "401", "402", "403", "404", "405", "406", "407", "408"}
+LISTED = GH | {"Bepza rest house", "A-Type"}
+MEALS = ["breakfast", "lunch", "snacks", "dinner"]
+STAY = {"name": "Guest Name", "role": "Purpose / Role", "brand": "Buyer / Brand / Dept", "room": "Room No.",
+        "in_date": "In Date", "out_date": "Out Date", "days": "Days (blank = auto)",
+        "manual_cost": "Room Cost (outside stay only)", "remarks": "Remarks"}
+MEAL = {"date": "Date", "brand": "Buyer / Brand / Dept", "breakfast": "Breakfast", "lunch": "Lunch",
+        "snacks": "Evening snacks", "dinner": "Dinner", "extra_food": "Extra Food (BDT)", "remarks": "Remarks"}
+RATE = {"rent": "Monthly house rent", "staff_salary": "Guest house staff salary", "others": "Others (soap, tissue etc.)",
+        "rooms": "Total rooms", "room_days": "Room rate divisor (days)", "breakfast": "Breakfast rate",
+        "lunch": "Lunch rate", "snacks": "Evening snacks rate", "dinner": "Dinner rate",
+        "cook_salary": "Cook team monthly salary", "meals_served": "Total meals in month (0 = auto)",
+        "transport": "Total HiAce transport cost", "share": "Buyer/QC share (0.35 = 35%)"}
+DATES, NUMS = {"in_date", "out_date", "date"}, {"days", "manual_cost", "extra_food", *MEALS}
+
+def clean(v):
+    if pd.isna(v):
+        return None
+    if isinstance(v, pd.Timestamp):
+        return v.date().isoformat()
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return v.item() if hasattr(v, "item") else v
+
+def frame(rows, cols):
+    df = pd.DataFrame(rows, columns=["id", *cols])
+    for c in cols:
+        if c in DATES:
+            df[c] = pd.to_datetime(df[c])
+        elif c in NUMS:
+            df[c] = pd.to_numeric(df[c]).astype(float)
+        else:
+            df[c] = df[c].astype("string")
+    return df
+
+def grid(sb, role, table, rows, cols, month, brands):
+    df = frame(rows, cols)
+    conf = {c: st.column_config.Column(label) for c, label in cols.items()}
+    conf["id"] = None
+    conf["brand"] = st.column_config.SelectboxColumn(cols["brand"], options=brands)
+    for c in DATES & set(cols):
+        conf[c] = st.column_config.DateColumn(cols[c], format="DD-MM-YY")
+    if role == "viewer":
+        st.dataframe(df, column_config=conf, hide_index=True)
+        return
+    new = st.data_editor(df, column_config=conf, num_rows="dynamic", hide_index=True, key=f"{table}{month}")
+    if st.button("Save changes", use_container_width=True):
+        records = [{k: clean(v) for k, v in r.items()} for r in new.to_dict("records")]
+        removed = set(df.id.dropna().astype(int)) - {int(r["id"]) for r in records if r["id"] is not None}
+        if removed:
+            sb.table(table).delete().in_("id", list(removed)).execute()
+        old = [{**r, "id": int(r["id"]), "month": month} for r in records if r["id"] is not None]
+        add = [{**{c: r[c] for c in cols}, "month": month} for r in records
+               if r["id"] is None and any(r[c] is not None for c in cols)]
+        if old:
+            sb.table(table).upsert(old).execute()
+        if add:
+            sb.table(table).insert(add).execute()
+        del st.session_state[f"{table}{month}"]
+        st.rerun()
+
+def calculate(stay, meals, rate):
+    r = {k: float(rate.get(k) or 0) for k in RATE}
+    room_rate = r["rent"] + r["staff_salary"] + r["others"]
+    room_rate = room_rate / r["rooms"] / r["room_days"] if r["rooms"] and r["room_days"] else 0
+    s = frame(stay, STAY)
+    days, cost = [], []
+    for x in s.itertuples():
+        room = "" if pd.isna(x.room) else x.room.strip()
+        d = x.days
+        if pd.isna(d):
+            ok = (room in LISTED or "," in room) and pd.notna(x.in_date) and pd.notna(x.out_date)
+            d = max(1, (x.out_date - x.in_date).days) if ok else 0
+        count = len(room.split(",")) if "," in room else int(room in GH)
+        days.append(d)
+        cost.append(x.manual_cost if pd.notna(x.manual_cost) else d * room_rate * count)
+    s["room_days"], s["room_cost"] = days, cost
+    m = frame(meals, MEAL)
+    m[[*MEALS, "extra_food"]] = m[[*MEALS, "extra_food"]].fillna(0)
+    m["total_meals"] = m[MEALS].sum(axis=1)
+    m["food_cost"] = sum(m[c] * r[c] for c in MEALS)
+    served = r["meals_served"] or m.total_meals.sum()
+    for df in (s, m):
+        df["brand"] = df.brand.fillna("(none)").str.strip()
+        df["key"] = df.brand.str.casefold()
+    names = pd.concat([s[["key", "brand"]], m[["key", "brand"]]]).drop_duplicates("key").set_index("key").brand
+    t = pd.DataFrame(index=names.index)
+    t["Buyer / Brand / Dept"] = names
+    t["Room Days"] = s.groupby("key").room_days.sum()
+    for c in MEALS:
+        t[MEAL[c]] = m.groupby("key")[c].sum()
+    t["Total Meals"] = m.groupby("key").total_meals.sum()
+    t["Room Cost"] = s.groupby("key").room_cost.sum()
+    t["Food Cost"] = m.groupby("key").food_cost.sum()
+    t["Extra Food"] = m.groupby("key").extra_food.sum()
+    t = t.fillna(0)
+    t["Cook Team Cost"] = t["Total Meals"] * (r["cook_salary"] / served if served else 0)
+    t["Transport Cost"] = t["Total Meals"] * (r["transport"] * r["share"] / served if served else 0)
+    t["Grand Total"] = t[["Room Cost", "Food Cost", "Extra Food", "Cook Team Cost", "Transport Cost"]].sum(axis=1)
+    total = t["Grand Total"].sum()
+    t["% Share"] = (t["Grand Total"] / total * 100) if total else 0
+    return t.reset_index(drop=True), s.drop(columns=["id", "key"]), m.drop(columns=["id", "key"])
+
+def excel(sheets):
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as xl:
+        for name, df in sheets.items():
+            df.to_excel(xl, sheet_name=name, index=False)
+            ws = xl.sheets[name]
+            ws.freeze_panes = "B2"
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="1F4E78")
+                ws.column_dimensions[cell.column_letter].width = 18
+            for row in ws.iter_rows(min_row=2):
+                for cell in row:
+                    if isinstance(cell.value, float):
+                        cell.number_format = "#,##0.00"
+    return out.getvalue()
+
+def read_excel(file):
+    v = openpyxl.load_workbook(file, data_only=True)
+    f = openpyxl.load_workbook(file)
+    c = v["Cost"]
+    cells = "C7 C8 C9 C6 C11 C17 C18 C19 C20 C28 C30 C37 C38".split()
+    rate = {k: c[a].value for k, a in zip(RATE, cells)}
+    def day(x):
+        d = pd.to_datetime(x, dayfirst=True, errors="coerce")
+        return None if pd.isna(d) else d.date().isoformat()
+    def text(x):
+        return None if x is None else str(x).strip()
+    stay, meals, s = [], [], v["Stay & meal"]
+    for i in range(4, s.max_row + 1):
+        g = lambda col: s[f"{col}{i}"].value
+        if not g("B"):
+            continue
+        room = text(g("F"))
+        typed = any(not str(f["Stay & meal"][f"{col}{i}"].value).startswith("=") for col in "JK")
+        stay.append({"name": text(g("B")), "role": text(g("C")), "brand": text(g("D")), "room": room,
+                     "in_date": day(g("G")), "out_date": day(g("H")),
+                     "days": None if room in LISTED else g("I"),
+                     "manual_cost": g("K") if typed else None, "remarks": text(g("L"))})
+    for row in v["Brand meal"].iter_rows(min_row=4, max_col=10, values_only=True):
+        d, brand, b, l, sn, dn, _, _, extra, note = row
+        if brand:
+            meals.append({"date": day(d), "brand": text(brand), "breakfast": b, "lunch": l, "snacks": sn,
+                          "dinner": dn, "extra_food": extra, "remarks": text(note)})
+    return rate, stay, meals
+
+def guest_pages(sb, role, fetch, brands):
+    def month_pick():
+        c1, c2 = st.columns(2)
+        y = c1.number_input("Year", 2025, 2040, date.today().year)
+        mo = c2.selectbox("Month", range(1, 13), index=date.today().month - 1)
+        return f"{y}-{mo:02d}"
+    def of(table, month):
+        return [r for r in fetch(table) if r["month"] == month]
+
+    def add_guest():
+        with st.form("addstay", clear_on_submit=True):
+            name = st.text_input("Guest name *")
+            role_name = st.text_input("Purpose / Role")
+            brand = st.selectbox("Buyer / Brand / Dept *", brands, index=None)
+            room = st.selectbox("Room", sorted(LISTED) + ["N/A"], index=None)
+            other = st.text_input("Other room / hotel name (if not in list)")
+            c1, c2 = st.columns(2)
+            d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY")
+            d2 = c2.date_input("Out date", date.today(), format="DD/MM/YYYY")
+            cost = st.number_input("Hotel / outside room cost (BDT)", min_value=0.0, step=100.0)
+            if st.form_submit_button("Add guest", use_container_width=True):
+                if not (name.strip() and brand) or d2 < d1:
+                    st.error("Enter guest name, brand and correct dates.")
+                    return
+                sb.table("adm_guest_stay").insert({
+                    "month": d1.isoformat()[:7], "name": name.strip(), "role": role_name, "brand": brand,
+                    "room": other.strip() or room, "in_date": d1.isoformat(), "out_date": d2.isoformat(),
+                    "manual_cost": cost or None}).execute()
+                st.success(f"Added {name}")
+
+    def daily_meals():
+        d = st.date_input("Meal date", date.today(), format="DD/MM/YYYY").isoformat()
+        rows = [r for r in fetch("adm_brand_meal") if r["date"] == d]
+        rows += [{"brand": b} for b in brands if b not in {r["brand"] for r in rows}]
+        df = frame(rows, MEAL)
+        conf = {c: st.column_config.Column(label) for c, label in MEAL.items()}
+        conf.update(id=None, date=None)
+        new = st.data_editor(df, column_config=conf, disabled=["brand"], hide_index=True, key=f"day{d}")
+        if st.button("Save this day", type="primary", use_container_width=True):
+            old, add = [], []
+            for rec in new.to_dict("records"):
+                r = {k: clean(v) for k, v in rec.items()}
+                r.update(date=d, month=d[:7])
+                if r["id"] is not None:
+                    old.append({**r, "id": int(r["id"])})
+                elif any(r[c] is not None for c in [*MEALS, "extra_food", "remarks"]):
+                    r.pop("id")
+                    add.append(r)
+            if old:
+                sb.table("adm_brand_meal").upsert(old).execute()
+            if add:
+                sb.table("adm_brand_meal").insert(add).execute()
+            del st.session_state[f"day{d}"]
+            st.success("Saved")
+
+    def stay_page():
+        st.subheader("Guest Log")
+        if role != "viewer":
+            add_guest()
+        st.markdown("**Monthly list (edit or delete here)**")
+        month = month_pick()
+        grid(sb, role, "adm_guest_stay", of("adm_guest_stay", month), STAY, month, brands)
+
+    def meal_page():
+        st.subheader("Brand-wise Meal Entry")
+        if role != "viewer":
+            daily_meals()
+        st.markdown("**Monthly list (edit or delete here)**")
+        month = month_pick()
+        grid(sb, role, "adm_brand_meal", of("adm_brand_meal", month), MEAL, month, brands)
+
+    def summary_page():
+        st.subheader("Guest Cost Summary")
+        month = month_pick()
+        saved = of("adm_month_rate", month)
+        everything = fetch("adm_month_rate")
+        base = saved[0] if saved else (max(everything, key=lambda r: r["month"]) if everything else {"rooms": 14, "room_days": 10})
+        if role == "admin":
+            with st.expander("Monthly cost rates", expanded=not saved):
+                with st.form(f"rate{month}"):
+                    values = {k: st.number_input(label, value=float(base.get(k) or 0), format="%.2f", key=f"{k}{month}")
+                              for k, label in RATE.items()}
+                    if st.form_submit_button("Save rates"):
+                        sb.table("adm_month_rate").upsert({"month": month, **values}, on_conflict="month").execute()
+                        st.rerun()
+        if not saved:
+            st.info("Save this month's rates to see the summary.")
+            return
+        t, s, m = calculate(of("adm_guest_stay", month), of("adm_brand_meal", month), saved[0])
+        meals, served = t["Total Meals"].sum(), float(saved[0]["meals_served"] or 0)
+        a, b = st.columns(2)
+        a.metric("Grand total (BDT)", f"{t['Grand Total'].sum():,.2f}")
+        b.metric("Total meals entered", f"{meals:,.0f}")
+        if served and served != meals:
+            st.warning(f"Rate setting has {served:,.0f} meals but entries have {meals:,.0f}, "
+                       "so cook and transport cost are not fully allocated.")
+        total = t.sum(numeric_only=True).to_dict()
+        t = pd.concat([t, pd.DataFrame([{"Buyer / Brand / Dept": "TOTAL", **total}])], ignore_index=True)
+        st.dataframe(t.round(2), hide_index=True)
+        rates = pd.DataFrame({"Item": list(RATE.values()), "Value": [saved[0][k] for k in RATE]})
+        sheets = {"Cost": rates, "Stay & meal": s.rename(columns={**STAY, "room_days": "Days", "room_cost": "Room Cost (BDT)"}),
+                  "Brand meal": m.rename(columns={**MEAL, "total_meals": "Total Meals", "food_cost": "Food Cost (BDT)"}),
+                  "Summary": t}
+        st.download_button("Download Excel", excel(sheets), f"Guest_cost_{month}.xlsx", use_container_width=True)
+
+    def import_page():
+        st.subheader("Import guest Excel")
+        month = month_pick()
+        file = st.file_uploader("Excel file", type="xlsx")
+        if file and st.button("Import"):
+            if any(of(t, month) for t in ["adm_guest_stay", "adm_brand_meal", "adm_month_rate"]):
+                st.error("This month already has data, so nothing was imported.")
+                return
+            rate, stay, meals = read_excel(file)
+            for b in sorted({r["brand"] for r in stay + meals if r["brand"]} - set(brands)):
+                sb.table("adm_master").insert({"kind": "buyer", "name": b}).execute()
+            for table, rows in [("adm_guest_stay", stay), ("adm_brand_meal", meals)]:
+                if rows:
+                    sb.table(table).insert([{**r, "month": month} for r in rows]).execute()
+            sb.table("adm_month_rate").insert({**rate, "month": month}).execute()
+            st.success(f"Imported {len(stay)} guest rows and {len(meals)} meal rows.")
+
+    result = {"Guest Log": stay_page, "Brand Meals": meal_page}
+    if role != "entry":
+        result["Guest Summary"] = summary_page
+    if role == "admin":
+        result["Import Guest Excel"] = import_page
+    return result
+
 pages = {"Report": report_page}
 if role != "viewer":
     pages = {"Expense Entry": expense_page, "Vehicle Trip": trip_page, **pages, "Setup": master_page}
-page = st.sidebar.radio("Menu", list(pages))
+pages.update(guest_pages(sb, role, fetch, names("buyer")))
+page = st.selectbox("Menu", list(pages))
 if st.sidebar.button("Logout"):
     sb.auth.sign_out({"scope": "local"})
     st.session_state.clear()
