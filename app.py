@@ -98,12 +98,14 @@ def split(base, amount, people):
         rows.append(row)
     return rows
 
+PURPOSES = ["Inspection", "Audit", "Visit", "Meeting", "Training", "Commercial", "Maintenance", "Official Work"]
+
 def common():
     d = st.date_input("Date", date.today())
     buyer = st.selectbox("Buyer", names("buyer"), index=None)
     visit = st.selectbox("Visit / Shipment", names("visit"), index=None)
-    purpose = st.text_input("Purpose *")
-    return {"date": d.isoformat(), "buyer": buyer, "visit": visit, "purpose": purpose.strip()}
+    purpose = st.selectbox("Purpose * (choose or type)", PURPOSES, index=None, accept_new_options=True)
+    return {"date": d.isoformat(), "buyer": buyer, "visit": visit, "purpose": (purpose or "").strip()}
 
 def expense_page(khats):
     st.subheader(" / ".join(khats) + " cost entry")
@@ -304,7 +306,7 @@ def master_page():
 GH = {"101", "102", "301", "302", "303", "304", "401", "402", "403", "404", "405", "406", "407", "408"}
 LISTED = GH | {"Bepza rest house", "A-Type"}
 MEALS = ["breakfast", "lunch", "snacks", "dinner"]
-STAY = {"name": "Guest Name", "role": "Purpose / Role", "brand": "Buyer / Brand / Dept", "room": "Room No.",
+STAY = {"name": "Guest Name", "role": "Work details", "brand": "Buyer / Brand / Dept", "room": "Room No.", "purpose": "Purpose",
         "in_date": "In Date", "out_date": "Out Date", "days": "Days (blank = auto)",
         "manual_cost": "Room Cost (outside stay only)", "remarks": "Remarks"}
 MEAL = {"date": "Date", "brand": "Buyer / Brand / Dept", "breakfast": "Breakfast", "lunch": "Lunch",
@@ -461,24 +463,77 @@ def guest_pages(sb, role, fetch, brands):
 
     def add_guest():
         with st.form("addstay", clear_on_submit=True):
-            name = st.text_input("Guest name *")
-            role_name = st.text_input("Purpose / Role")
-            brand = st.selectbox("Buyer / Brand / Dept *", brands, index=None)
-            room = st.selectbox("Room", sorted(LISTED) + ["N/A"], index=None)
-            other = st.text_input("Other room / hotel name (if not in list)")
             c1, c2 = st.columns(2)
+            brand = c1.selectbox("Buyer / Brand *", brands, index=None, placeholder="Select")
+            name = c2.text_input("Guest name *")
+            purpose = c1.selectbox("Purpose *", PURPOSES, index=None, accept_new_options=True, placeholder="Select")
+            work = c2.text_input("Work details")
+            room = c1.selectbox("Room / Location *", sorted(GH) + ["Bepza rest house", "A-Type", "Pakshey Hotel", "N/A"],
+                                index=None, accept_new_options=True, placeholder="Select or type")
+            cost = c2.number_input("Hotel cost (outside stay only)", min_value=0.0, step=100.0)
             d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY")
             d2 = c2.date_input("Out date", date.today(), format="DD/MM/YYYY")
-            cost = st.number_input("Hotel / outside room cost (BDT)", min_value=0.0, step=100.0)
-            if st.form_submit_button("Add guest", use_container_width=True):
-                if not (name.strip() and brand) or d2 < d1:
-                    st.error("Enter guest name, brand and correct dates.")
+            if st.form_submit_button("Check in guest", type="primary", use_container_width=True):
+                if not (brand and name.strip() and purpose and room) or d2 < d1:
+                    st.error("Fill all * fields and check the dates.")
                     return
                 sb.table("adm_guest_stay").insert({
-                    "month": d1.isoformat()[:7], "name": name.strip(), "role": role_name, "brand": brand,
-                    "room": other.strip() or room, "in_date": d1.isoformat(), "out_date": d2.isoformat(),
-                    "manual_cost": cost or None}).execute()
-                st.success(f"Added {name}")
+                    "month": d1.isoformat()[:7], "name": name.strip(), "brand": brand, "purpose": purpose, "role": work,
+                    "room": room, "in_date": d1.isoformat(), "out_date": d2.isoformat(), "manual_cost": cost or None}).execute()
+                st.success(f"{name} checked in to {room}")
+
+    def guest_meals_page():
+        st.subheader("Daily guest meals")
+        d = st.date_input("Date", date.today(), format="DD/MM/YYYY").isoformat()
+        here = [r for r in fetch("adm_guest_stay")
+                if r["in_date"] and r["out_date"] and r["in_date"] <= d <= r["out_date"]]
+        if not here:
+            st.info("No guest on this date. Check in a guest first.")
+            return
+        used = {r["room"] for r in here}
+        c1, c2 = st.columns(2)
+        c1.metric("Guests", len(here))
+        c2.metric("Vacant rooms", len(GH - used))
+        st.caption("Vacant: " + (", ".join(sorted(GH - used)) or "none"))
+        saved = {r["stay_id"]: r for r in fetch("adm_guest_meal") if r["date"] == d}
+        tick = role != "viewer" and st.checkbox("Tick all meals for guests not yet saved", key=f"all{d}")
+        df = pd.DataFrame([{"id": r["id"], "Room": r["room"], "Guest": r["name"], "Brand": r["brand"],
+                            **{MEAL[c]: saved.get(r["id"], {}).get(c, tick) for c in MEALS}}
+                           for r in sorted(here, key=lambda x: str(x["room"]))])
+        new = st.data_editor(df, hide_index=True, column_config={"id": None}, key=f"gm{d}{tick}",
+                             disabled=True if role == "viewer" else ["Room", "Guest", "Brand"])
+        a, b, c, e = st.columns(4)
+        for col, meal in zip([a, b, c, e], MEALS):
+            col.metric(MEAL[meal], int(new[MEAL[meal]].sum()))
+        if role != "viewer" and st.button("Save meals", type="primary", use_container_width=True):
+            rows = [{"stay_id": int(x["id"]), "date": d, **{c: bool(x[MEAL[c]]) for c in MEALS}}
+                    for x in new.to_dict("records")]
+            sb.table("adm_guest_meal").upsert(rows, on_conflict="stay_id,date").execute()
+            st.success("Saved")
+
+    def meal_rows(month):
+        stays = {r["id"]: r for r in fetch("adm_guest_stay")}
+        return [{"date": r["date"], "brand": stays[r["stay_id"]]["brand"], "remarks": stays[r["stay_id"]]["name"],
+                 "extra_food": 0, **{c: int(r[c]) for c in MEALS}}
+                for r in fetch("adm_guest_meal") if r["date"][:7] == month]
+
+    def register_page():
+        st.subheader("Monthly guest register")
+        month = month_pick()
+        stays = {r["id"]: r for r in fetch("adm_guest_stay")}
+        rows = [{"Brand": stays[r["stay_id"]]["brand"], "Guest": stays[r["stay_id"]]["name"],
+                 "Room": stays[r["stay_id"]]["room"], **{MEAL[c]: int(r[c]) for c in MEALS}}
+                for r in fetch("adm_guest_meal") if r["date"][:7] == month]
+        if not rows:
+            st.info("No guest meals saved for this month.")
+            return
+        df = pd.DataFrame(rows)
+        cols = [MEAL[c] for c in MEALS]
+        for title, keys in [("Brand wise", ["Brand"]), ("Guest wise", ["Brand", "Guest", "Room"])]:
+            t = df.groupby(keys, as_index=False, dropna=False)[cols].sum()
+            t["Total Meals"] = t[cols].sum(axis=1)
+            st.markdown(f"**{title}**")
+            st.dataframe(t, hide_index=True, use_container_width=True)
 
     def daily_meals():
         d = st.date_input("Meal date", date.today(), format="DD/MM/YYYY").isoformat()
@@ -506,10 +561,10 @@ def guest_pages(sb, role, fetch, brands):
             st.success("Saved")
 
     def stay_page():
-        st.subheader("Guest Log")
+        st.subheader("Guest check-in")
         if role != "viewer":
             add_guest()
-        st.markdown("**Monthly list (edit or delete here)**")
+        st.markdown("**Guest list of the month (edit or delete here)**")
         month = month_pick()
         grid(sb, role, "adm_guest_stay", of("adm_guest_stay", month), STAY, month, brands)
 
@@ -538,7 +593,10 @@ def guest_pages(sb, role, fetch, brands):
         if not saved:
             st.info("Save this month's rates to see the summary.")
             return
-        t, s, m = calculate(of("adm_guest_stay", month), of("adm_brand_meal", month), saved[0])
+        extra, named = of("adm_brand_meal", month), meal_rows(month)
+        if extra and named:
+            st.warning("This month has both guest meals and group meals. Make sure none is entered twice.")
+        t, s, m = calculate(of("adm_guest_stay", month), extra + named, saved[0])
         meals, served = t["Total Meals"].sum(), float(saved[0]["meals_served"] or 0)
         a, b = st.columns(2)
         a.metric("Grand total (BDT)", f"{t['Grand Total'].sum():,.2f}")
@@ -572,7 +630,8 @@ def guest_pages(sb, role, fetch, brands):
             sb.table("adm_month_rate").insert({**rate, "month": month}).execute()
             st.success(f"Imported {len(stay)} guest rows and {len(meals)} meal rows.")
 
-    result = {"Guest Log": stay_page, "Brand Meals": meal_page}
+    result = {"Guest Log": stay_page, "Daily Meals": guest_meals_page, "Monthly Register": register_page,
+              "Brand Meals": meal_page}
     if role != "entry":
         result["Guest Summary"] = summary_page
     if role == "admin":
@@ -593,13 +652,13 @@ def page(title, fn, *args):
 g = guest_pages(sb, role, fetch, names("buyer"))
 can_edit = role != "viewer"
 menu = {"Home": [page("Dashboard", dashboard_page)]}
-menu["Guest"] = [page(n, g[n]) for n in ["Guest Log", "Guest Summary", "Import Guest Excel"] if n in g]
+menu["Guest"] = [page(n, g[n]) for n in ["Guest Log", "Daily Meals", "Monthly Register", "Guest Summary", "Import Guest Excel"] if n in g]
 vehicle = [page(f"{k} Vehicle", trip_page, k) for k in VTYPES] if can_edit else []
 if can_edit:
     vehicle.append(page("Other Vehicle Cost", expense_page, ["Transport"]))
 menu["Vehicle"] = vehicle + [page("Vehicle Cost Details", report_page, "Transport")]
 food = [page("Food Purchase", purchase_page), page("Other Food Cost", expense_page, ["Food"])] if can_edit else []
-menu["Food"] = food + [page("Brand Meals", g["Brand Meals"]), page("Food Cost Details", report_page, "Food")]
+menu["Food"] = food + [page("Group Meals", g["Brand Meals"]), page("Food Cost Details", report_page, "Food")]
 if can_edit:
     menu["Other Cost"] = [page("Stay and Other Cost", expense_page, ["Accommodation", "Guest House", "Others"])]
 menu["Reports"] = [page("All Reports", report_page)]
