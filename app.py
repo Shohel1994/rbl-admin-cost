@@ -15,8 +15,14 @@ if "sb" not in st.session_state:
     st.session_state.sb = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
 sb = st.session_state.sb
 
-st.title("Renaissance Barind Ltd.")
-st.caption("Ishwardi EPZ, Pakshi, Pabna | Admin Cost Tracking")
+st.markdown("""<style>
+.block-container{padding-top:4rem;max-width:1100px}
+.brand{background:#0F3D4C;color:#fff;padding:16px 20px;border-radius:10px;border-bottom:4px solid #D9A441;margin-bottom:12px}
+.brand b{font-size:1.35rem;display:block}.brand span{font-size:.85rem;opacity:.85}
+[data-testid="stMetric"]{border:1px solid rgba(128,128,128,.3);border-left:4px solid #D9A441;border-radius:8px;padding:10px 14px}
+[data-testid="stForm"]{border-radius:10px}
+</style><div class="brand"><b>Renaissance Barind Ltd.</b><span>Ishwardi EPZ, Pakshi, Pabna | Admin Cost Management</span></div>""",
+            unsafe_allow_html=True)
 
 TOKEN = "rbl_refresh_token"  # saved in this browser only
 
@@ -99,10 +105,14 @@ def common():
     purpose = st.text_input("Purpose *")
     return {"date": d.isoformat(), "buyer": buyer, "visit": visit, "purpose": purpose.strip()}
 
-def expense_page():
-    with st.form("exp", clear_on_submit=True):
-        cat = st.selectbox("Category *", list(cat_map), index=None)
+def expense_page(khats):
+    st.subheader(" / ".join(khats) + " cost entry")
+    options = [k for k in cat_map if k.split(" › ")[0] in khats]
+    with st.form(f"exp{khats[0]}", clear_on_submit=True):
+        cat = st.selectbox("Category *", options, index=None)
         base = common()
+        if "Transport" in khats:
+            base["vehicle"] = st.selectbox("Vehicle", names("vehicle"), index=None)
         people = st.multiselect("For whom (amount is split equally)", names("person"))
         amount = st.number_input("Total amount (BDT) *", min_value=0.0, step=50.0)
         voucher = st.text_input("Voucher no.")
@@ -121,10 +131,20 @@ def expense_page():
             sb.table("adm_expenses").insert(split(base, amount, people)).execute()
             st.success("Saved")
 
-def trip_page():
-    with st.form("trip", clear_on_submit=True):
+VTYPES = ["HiAce", "Shipment", "Rent"]
+vtype = {m["name"]: m["type"] for m in master if m["kind"] == "vehicle"}
+
+def trip_page(kind):
+    st.subheader(f"{kind} vehicle trip")
+    with st.expander(f"Add a new {kind} vehicle"):
+        with st.form(f"veh{kind}", clear_on_submit=True):
+            new_name = st.text_input("Vehicle name / number")
+            if st.form_submit_button("Add vehicle") and new_name.strip():
+                sb.table("adm_master").insert({"kind": "vehicle", "name": new_name.strip(), "type": kind}).execute()
+                st.rerun()
+    with st.form(f"trip{kind}", clear_on_submit=True):
         base = common()
-        vehicle = st.selectbox("Vehicle *", names("vehicle"), index=None)
+        vehicle = st.selectbox("Vehicle *", [n for n in names("vehicle") if vtype[n] in (kind, None)], index=None)
         driver = st.selectbox("Driver", [n for n in names("person") if ptype[n] == "Driver"], index=None)
         route = st.text_input("Route (from - to)")
         people = st.multiselect("Passengers (cost is split equally)", names("person"))
@@ -149,7 +169,50 @@ def trip_page():
             sb.table("adm_expenses").insert(rows).execute()
             st.success(f"Saved. Distance {end - start:,.0f} km")
 
-def report_page():
+def purchase_page():
+    st.subheader("Food purchase")
+    with st.form("buy", clear_on_submit=True):
+        d = st.date_input("Purchase date", date.today(), format="DD/MM/YYYY")
+        c1, c2 = st.columns(2)
+        shop = c1.text_input("Shop / Market")
+        buyer_name = c2.text_input("Purchased by")
+        voucher = st.text_input("Voucher no.")
+        blank = pd.DataFrame({"item": pd.Series([None] * 5, dtype="string"), "qty": [None] * 5,
+                              "unit": pd.Series([None] * 5, dtype="string"), "rate": [None] * 5})
+        items = st.data_editor(blank, num_rows="dynamic", hide_index=True, column_config={
+            "item": st.column_config.TextColumn("Item"),
+            "qty": st.column_config.NumberColumn("Qty", min_value=0.0),
+            "unit": st.column_config.SelectboxColumn("Unit", options=["kg", "litre", "pcs", "packet", "bag"]),
+            "rate": st.column_config.NumberColumn("Unit price (BDT)", min_value=0.0)})
+        if st.form_submit_button("Save purchase", type="primary", use_container_width=True):
+            good = items.dropna(subset=["item", "qty", "rate"])
+            if good.empty:
+                st.error("Fill item, qty and unit price.")
+                return
+            rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")], "purpose": "Food purchase",
+                     "item": r.item.strip(), "qty": float(r.qty), "unit": None if pd.isna(r.unit) else r.unit,
+                     "amount": round(float(r.qty) * float(r.rate), 2), "voucher": voucher, "paid_by": buyer_name,
+                     "note": shop} for r in good.itertuples()]
+            sb.table("adm_expenses").insert(rows).execute()
+            st.success(f"Saved {len(rows)} items, total BDT {sum(r['amount'] for r in rows):,.2f}")
+
+def dashboard_page():
+    st.subheader(f"This month: {date.today():%B %Y}")
+    data = fetch("adm_expenses", "id,date,amount,adm_categories(khat)")
+    month = date.today().isoformat()[:7]
+    rows = [(r["adm_categories"]["khat"], float(r["amount"])) for r in data if r["date"][:7] == month]
+    if not rows:
+        st.info("No expenses entered this month.")
+        return
+    t = pd.DataFrame(rows, columns=["Module", "BDT"]).groupby("Module").BDT.sum()
+    st.metric("Total admin cost (BDT)", f"{t.sum():,.2f}")
+    cols = st.columns(3)
+    for i, (name, value) in enumerate(t.items()):
+        cols[i % 3].metric(name, f"{value:,.0f}")
+    st.bar_chart(t)
+
+def report_page(khat=None):
+    st.subheader(f"{khat or 'All'} cost details")
     data = fetch("adm_expenses", "*, adm_categories(khat,sub)")
     if not data:
         st.info("No expenses yet.")
@@ -159,13 +222,16 @@ def report_page():
     df["sub"] = df.adm_categories.str["sub"]
     df["date"] = pd.to_datetime(df.date)
     df = df.drop(columns=["adm_categories", "category_id", "created_by", "is_salary"])
+    df["vehicle_type"] = df.vehicle.map(vtype)
+    if khat:
+        df = df[df.khat == khat]
     with st.expander("Filters", expanded=True):
         a, b = st.columns(2)
         d1 = a.date_input("From", date.today().replace(day=1))
         d2 = b.date_input("To", date.today())
         df = df[df.date.between(pd.Timestamp(d1), pd.Timestamp(d2))]
         labels = {"buyer": "Buyer", "person": "Person", "person_type": "Person type", "khat": "Category",
-                  "sub": "Sub-category", "purpose": "Purpose", "vehicle": "Vehicle", "visit": "Visit"}
+                  "sub": "Sub-category", "purpose": "Purpose", "vehicle": "Vehicle", "vehicle_type": "Vehicle type", "visit": "Visit"}
         for col, label in labels.items():
             pick = st.multiselect(label, sorted(df[col].dropna().unique()))
             if pick:
@@ -181,7 +247,13 @@ def report_page():
         {k: "(none)" for k in ["buyer", "person", "vehicle", "purpose"]})
     views = {"Buyer": ["buyer", "purpose"], "Person": ["person", "purpose"], "Category": ["khat", "sub"],
              "Vehicle": ["vehicle", "sub"], "Month": ["month", "khat"]}
+    if df.empty:
+        st.info("No data for these filters.")
+        return
+    views["Vehicle type"] = ["vehicle_type", "sub"]
     sums = {n: df.groupby(g, as_index=False).amount.sum() for n, g in views.items()}
+    if "item" in df and df["item"].notna().any():
+        sums["Item"] = df.groupby(["item", "unit"], as_index=False, dropna=False)[["qty", "amount"]].sum()
     for tab, (n, t) in zip(st.tabs(list(sums)), sums.items()):
         tab.dataframe(t, hide_index=True, use_container_width=True)
         if n != "Vehicle":
@@ -219,7 +291,7 @@ def master_page():
             ok = khat.strip() and sub.strip()
         else:
             name = st.text_input("Name")
-            typ = st.selectbox("Type", TYPES) if kind == "person" else None
+            typ = st.selectbox("Type", TYPES if kind == "person" else VTYPES) if kind in ("person", "vehicle") else None
             row, table = {"kind": kind, "name": name.strip(), "type": typ}, "adm_master"
             ok = name.strip()
         if st.form_submit_button("Add") and ok:
@@ -507,14 +579,29 @@ def guest_pages(sb, role, fetch, brands):
         result["Import Guest Excel"] = import_page
     return result
 
-pages = {"Report": report_page}
-if role != "viewer":
-    pages = {"Expense Entry": expense_page, "Vehicle Trip": trip_page, **pages, "Setup": master_page}
-pages.update(guest_pages(sb, role, fetch, names("buyer")))
-page = st.selectbox("Menu", list(pages))
-if st.sidebar.button("Logout"):
-    sb.auth.sign_out({"scope": "local"})
-    st.session_state.clear()
-    st.session_state.logged_out = True
-    st.rerun()
-pages[page]()
+def logout_page():
+    if st.button("Log out", type="primary"):
+        sb.auth.sign_out({"scope": "local"})
+        st.session_state.clear()
+        st.session_state.logged_out = True
+        st.rerun()
+
+def page(title, fn, *args):
+    slug = title.lower().replace(" ", "-")
+    return st.Page(lambda: fn(*args), title=title, url_path=slug)
+
+g = guest_pages(sb, role, fetch, names("buyer"))
+can_edit = role != "viewer"
+menu = {"Home": [page("Dashboard", dashboard_page)]}
+menu["Guest"] = [page(n, g[n]) for n in ["Guest Log", "Guest Summary", "Import Guest Excel"] if n in g]
+vehicle = [page(f"{k} Vehicle", trip_page, k) for k in VTYPES] if can_edit else []
+if can_edit:
+    vehicle.append(page("Other Vehicle Cost", expense_page, ["Transport"]))
+menu["Vehicle"] = vehicle + [page("Vehicle Cost Details", report_page, "Transport")]
+food = [page("Food Purchase", purchase_page), page("Other Food Cost", expense_page, ["Food"])] if can_edit else []
+menu["Food"] = food + [page("Brand Meals", g["Brand Meals"]), page("Food Cost Details", report_page, "Food")]
+if can_edit:
+    menu["Other Cost"] = [page("Stay and Other Cost", expense_page, ["Accommodation", "Guest House", "Others"])]
+menu["Reports"] = [page("All Reports", report_page)]
+menu["Account"] = ([page("Setup", master_page)] if can_edit else []) + [page("Logout", logout_page)]
+st.navigation(menu, position="top").run()
