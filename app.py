@@ -590,7 +590,7 @@ def guest_pages(sb, role, fetch, brands):
         k[2].metric("Room nights", f"{sum(days):,.0f}")
         if rate:
             k[3].metric("Room cost (BDT)", f"{sum(cost):,.0f}")
-        tabs = st.tabs((["Check-in"] if role != "viewer" else []) + ["Guest Register", "Room Board"])
+        tabs = list(st.tabs((["Check-in"] if role != "viewer" else []) + ["Guest Register", "Room Board"]))
         if role != "viewer":
             with tabs.pop(0):
                 add_guest()
