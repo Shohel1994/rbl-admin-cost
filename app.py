@@ -461,6 +461,20 @@ def read_excel(file):
                           "dinner": dn, "extra_food": extra, "remarks": text(note)})
     return rate, stay, meals
 
+def rooms_of(text):
+    return [x.strip() for x in str(text or "").split(",") if x.strip()]
+
+def clash(a, b):
+    """a, b = (rooms, in_date, out_date). Returns the guest-house rooms both stays use on the same nights."""
+    shared = set(rooms_of(a[0])) & set(rooms_of(b[0])) & GH
+    if not shared or not a[1] or not b[1]:
+        return set()
+    def span(i, o):
+        start = date.fromisoformat(i)
+        return start, (max(date.fromisoformat(o), start + timedelta(days=1)) if o else date.max)
+    (s1, e1), (s2, e2) = span(a[1], a[2]), span(b[1], b[2])
+    return shared if s1 < e2 and s2 < e1 else set()
+
 def guest_pages(sb, role, fetch, brands):
     def month_pick():
         c1, c2 = st.columns(2)
@@ -470,31 +484,52 @@ def guest_pages(sb, role, fetch, brands):
     def of(table, month):
         return [r for r in fetch(table) if r["month"] == month]
 
+    OTHER_LOCS = ["Bepza rest house", "A-Type", "Pakshey Hotel", "Other Hotel", "N/A"]
+
     def room_options(extra=()):
         base = sorted(GH) + ["Bepza rest house", "A-Type", "Pakshey Hotel", "Other Hotel", "N/A"]
         return base + sorted({x for x in extra if x and x not in base})
 
     def add_guest():
-        with st.form("addstay", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            cat = c1.selectbox("Category *", CATEGORIES, index=None, placeholder="Buyer / QC / Guest ...")
-            brand = c2.selectbox("Buyer / Brand / Dept *", brands, index=None, placeholder="Select")
-            name = c1.text_input("Guest name *")
-            purpose = c2.selectbox("Purpose *", PURPOSES, index=None, accept_new_options=True, placeholder="Select or type")
-            rooms = st.multiselect("Room(s) *", room_options(), placeholder="Choose one or more rooms")
-            work = c1.text_input("Work details")
-            cost = c2.number_input("Outside stay cost (hotel / rest house, BDT)", min_value=0.0, step=100.0)
-            d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY")
-            d2 = c2.date_input("Out date (leave empty until the guest leaves)", value=None, format="DD/MM/YYYY")
-            if st.form_submit_button("Check in guest", type="primary", use_container_width=True):
-                if not (cat and brand and name.strip() and purpose and rooms) or (d2 and d2 < d1):
-                    st.error("Fill all * fields and check the dates.")
-                    return
-                sb.table("adm_guest_stay").insert({
-                    "month": d1.isoformat()[:7], "name": name.strip(), "brand": brand, "category": cat,
-                    "purpose": purpose, "role": work, "room": ", ".join(rooms), "in_date": d1.isoformat(),
-                    "out_date": d2.isoformat() if d2 else None, "manual_cost": cost or None}).execute()
-                st.success(f"{name} checked in: {', '.join(rooms)}")
+        n = st.session_state.setdefault("ci", 0)
+        k = lambda x: f"{x}{n}"
+        c1, c2 = st.columns(2)
+        cat = c1.selectbox("Category *", CATEGORIES, index=None, placeholder="Buyer / QC / Guest ...", key=k("cat"))
+        brand = c2.selectbox("Buyer / Brand / Dept *", brands, index=None, placeholder="Select", key=k("brand"))
+        name = c1.text_input("Guest name *", key=k("name"))
+        purpose = c2.selectbox("Purpose *", PURPOSES, index=None, accept_new_options=True,
+                               placeholder="Select or type", key=k("pur"))
+        d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY", key=k("d1"))
+        d2 = c2.date_input("Out date (leave empty until the guest leaves)", value=None, format="DD/MM/YYYY", key=k("d2"))
+        i1, i2 = d1.isoformat(), (d2.isoformat() if d2 else None)
+        taken = {}
+        for r in fetch("adm_guest_stay"):
+            for room in clash((r["room"], r["in_date"], r["out_date"]), (",".join(GH), i1, i2)):
+                taken[room] = r["name"]
+        vacant = [x for x in sorted(GH) if x not in taken]
+        st.info("Vacant for these dates: " + (", ".join(vacant) or "none"))
+        if taken:
+            st.caption("Occupied: " + ", ".join(f"{r} ({who})" for r, who in sorted(taken.items())))
+        rooms = st.multiselect("Room(s) * (only vacant rooms are listed)", vacant + OTHER_LOCS,
+                               placeholder="Choose one or more rooms", key=k("rooms"))
+        work = c1.text_input("Work details", key=k("work"))
+        cost = c2.number_input("Outside stay cost (hotel / rest house, BDT)", min_value=0.0, step=100.0, key=k("cost"))
+        if d2 and d2 < d1:
+            st.error("Out date is before the in date.")
+        if st.button("Check in guest", type="primary", use_container_width=True, key=k("go")):
+            if not (cat and brand and name.strip() and purpose and rooms) or (d2 and d2 < d1):
+                st.error("Fill all * fields and check the dates.")
+                return
+            if set(rooms) & set(taken):
+                st.error("A selected room is already booked for these dates.")
+                return
+            sb.table("adm_guest_stay").insert({
+                "month": i1[:7], "name": name.strip(), "brand": brand, "category": cat, "purpose": purpose,
+                "role": work, "room": ", ".join(rooms), "in_date": i1, "out_date": i2,
+                "manual_cost": cost or None}).execute()
+            st.session_state.ci = n + 1
+            st.toast(f"{name} checked in: {', '.join(rooms)}")
+            st.rerun()
 
     def checkout_guest():
         st.markdown("**Check-out**")
@@ -514,13 +549,38 @@ def guest_pages(sb, role, fetch, brands):
             st.success(f'{inhouse[pick]["name"]} checked out')
             st.rerun()
 
+    def meal_history(d):
+        with st.expander(f"Date-wise meal history of {d[:7]}"):
+            stays = {r["id"]: r for r in fetch("adm_guest_stay")}
+            hist = [{"Date": r["date"], "Room": stays[r["stay_id"]]["room"], "Guest": stays[r["stay_id"]]["name"],
+                     "Brand": stays[r["stay_id"]]["brand"], **{MEAL[c]: int(r[c]) for c in MEALS}}
+                    for r in fetch("adm_guest_meal") if r["date"][:7] == d[:7] and r["stay_id"] in stays]
+            if not hist:
+                st.caption("No meals saved this month.")
+                return
+            t = pd.DataFrame(hist).sort_values(["Date", "Room"])
+            st.markdown("**Daily totals**")
+            st.dataframe(t.groupby("Date", as_index=False)[[MEAL[c] for c in MEALS]].sum(), hide_index=True,
+                         use_container_width=True)
+            st.markdown("**Guest-wise**")
+            st.dataframe(t, hide_index=True, use_container_width=True)
+
     def guest_meals_page():
         st.subheader("Daily guest meals")
-        d = st.date_input("Date", date.today(), format="DD/MM/YYYY").isoformat()
+        st.session_state.setdefault("mdate", date.today())
+        a, b, c = st.columns([1, 2, 1])
+        if a.button("◀ Previous day", use_container_width=True):
+            st.session_state.mdate -= timedelta(days=1)
+        if c.button("Next day ▶", use_container_width=True):
+            st.session_state.mdate += timedelta(days=1)
+        d = b.date_input("Meal date (any date)", key="mdate", format="DD/MM/YYYY").isoformat()
+        st.markdown(f"#### {date.fromisoformat(d):%A, %d %B %Y}")
+        st.caption("Tick to add a meal, untick to remove it, then press Save meals.")
         here = [r for r in fetch("adm_guest_stay")
                 if r["in_date"] and r["in_date"] <= d and (not r["out_date"] or d <= r["out_date"])]
         if not here:
             st.info("No guest on this date. Check in a guest first.")
+            meal_history(d)
             return
         used = {r["room"] for r in here}
         c1, c2 = st.columns(2)
@@ -529,11 +589,11 @@ def guest_pages(sb, role, fetch, brands):
         st.caption("Vacant: " + (", ".join(sorted(GH - used)) or "none"))
         saved = {r["stay_id"]: r for r in fetch("adm_guest_meal") if r["date"] == d}
         tick = role != "viewer" and st.checkbox("Tick all meals for guests not yet saved", key=f"all{d}")
-        df = pd.DataFrame([{"id": r["id"], "Room": r["room"], "Guest": r["name"], "Brand": r["brand"],
+        df = pd.DataFrame([{"id": r["id"], "Date": d, "Room": r["room"], "Guest": r["name"], "Brand": r["brand"],
                             **{MEAL[c]: saved.get(r["id"], {}).get(c, tick) for c in MEALS}}
                            for r in sorted(here, key=lambda x: str(x["room"]))])
         new = st.data_editor(df, hide_index=True, column_config={"id": None}, key=f"gm{d}{tick}",
-                             disabled=True if role == "viewer" else ["Room", "Guest", "Brand"])
+                             disabled=True if role == "viewer" else ["Date", "Room", "Guest", "Brand"])
         a, b, c, e = st.columns(4)
         for col, meal in zip([a, b, c, e], MEALS):
             col.metric(MEAL[meal], int(new[MEAL[meal]].sum()))
@@ -542,6 +602,7 @@ def guest_pages(sb, role, fetch, brands):
                     for x in new.to_dict("records")]
             sb.table("adm_guest_meal").upsert(rows, on_conflict="stay_id,date").execute()
             st.success("Saved")
+        meal_history(d)
 
     def meal_rows(month):
         stays = {r["id"]: r for r in fetch("adm_guest_stay")}
@@ -643,6 +704,19 @@ def guest_pages(sb, role, fetch, brands):
             if role != "viewer" and st.button("Save register", type="primary", use_container_width=True):
                 auto_of = dict(zip(df.id, auto))
                 recs = [{c: clean(v) for c, v in r.items()} for r in new.to_dict("records")]
+                orig = {r["id"]: (r["room"], r["in_date"], r["out_date"]) for r in rows}
+                entries = [(r["name"], (r["room"], r["in_date"], r["out_date"]), False)
+                           for r in fetch("adm_guest_stay") if r["month"] != month]
+                for r in recs:
+                    if r["in_date"] and (r["name"] or r["brand"]):
+                        t = (r["room"], r["in_date"], r["out_date"])
+                        entries.append((r["name"], t, r["id"] is None or orig.get(int(r["id"])) != t))
+                errs = sorted({f"{a[0]} and {b[0]}: room {', '.join(sorted(sh))}"
+                               for i, a in enumerate(entries) if a[2]
+                               for j, b in enumerate(entries) if i != j and (sh := clash(a[1], b[1]))})
+                if errs:
+                    st.error("Room already booked, nothing was saved:\n\n" + "\n".join(f"- {e}" for e in errs))
+                    return
                 keep = {int(r["id"]) for r in recs if r["id"] is not None}
                 gone = set(df.id.astype(int)) - keep
                 if gone:
