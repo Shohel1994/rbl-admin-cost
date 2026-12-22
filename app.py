@@ -2,6 +2,7 @@ import io, json, uuid
 from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from supabase import create_client
 from streamlit_js_eval import streamlit_js_eval
 import openpyxl
@@ -195,10 +196,9 @@ def recent_box(sub, key, limit=15):
 
 def groceries_page():
     st.subheader("Groceries purchase")
-    c1, c2, c3 = st.columns([1, 2, 1])
+    c1, c2 = st.columns([1, 2])
     d = c1.date_input("Date", date.today(), format="DD/MM/YYYY", key="gdate")
     target = c2.radio("Purchased for", ["Buyer, QC & Guest", "HOD"], horizontal=True, key="gfor")
-    by = c3.text_input("Purchased by", key="gby")
     extra = sb.table("adm_expenses").select("item").not_.is_("item", "null").order("id", desc=True).limit(1000).execute().data
     choices = sorted(set(GROCERY) | {r["item"] for r in extra}, key=str.casefold)
     ver = st.session_state.setdefault("gver", 0)
@@ -207,7 +207,7 @@ def groceries_page():
 
     with table_area:
         st.markdown("**Items to save**")
-        df = pd.DataFrame(cart, columns=["Item", "Qty", "Unit", "Rate", "Amount", "Remarks"])
+        df = pd.DataFrame(cart, columns=["Item", "Qty", "Rate", "Amount"])
         edited = st.data_editor(df, hide_index=True, num_rows="dynamic", disabled=True, use_container_width=True,
                                 key=f"gcart{ver}", column_config={"Amount": st.column_config.NumberColumn(format="%.2f")})
         total = float(edited["Amount"].sum())
@@ -215,9 +215,8 @@ def groceries_page():
         st.caption("To remove an item select its row and press Delete.")
         if st.button("Save all entries", type="primary", use_container_width=True, disabled=edited.empty):
             rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")],
-                     "purpose": f"Groceries - {target}", "item": r.Item, "qty": float(r.Qty), "unit": r.Unit,
-                     "amount": round(float(r.Amount), 2), "paid_by": by,
-                     "note": None if pd.isna(r.Remarks) else r.Remarks} for r in edited.itertuples()]
+                     "purpose": f"Groceries - {target}", "item": r.Item, "qty": float(r.Qty),
+                     "amount": round(float(r.Amount), 2)} for r in edited.itertuples()]
             sb.table("adm_expenses").insert(rows).execute()
             st.session_state.gcart, st.session_state.gver = [], ver + 1
             st.toast(f"Saved {len(rows)} items, BDT {total:,.2f}")
@@ -225,24 +224,43 @@ def groceries_page():
 
     with form_area:
         with st.form("gadd", clear_on_submit=True):
-            f = st.columns([4, 1, 1, 1])
+            f = st.columns([4, 1, 1])
             item = f[0].selectbox("Item (type to search)", choices, index=None, accept_new_options=True,
                                   placeholder="Type item name...")
             qty = f[1].number_input("Qty", min_value=0.0, value=1.0, step=0.5)
-            last = st.session_state.get("gunit", "kg")
-            unit = f[2].selectbox("Unit", UNITS, index=UNITS.index(last))
-            rate = f[3].number_input("Unit rate", min_value=0.0, step=1.0)
-            remark = st.text_input("Remarks (optional)")
-            if st.form_submit_button("Add item  (press Enter in the last box)", use_container_width=True):
+            rate = f[2].number_input("Unit rate", min_value=0.0, step=1.0)
+            if st.form_submit_button("Add item (Enter)", use_container_width=True):
                 if not item or qty <= 0 or rate <= 0:
                     st.error("Select an item and enter qty and rate.")
                 else:
-                    st.session_state.gunit = unit
                     st.session_state.gcart = edited.to_dict("records") + [
-                        {"Item": item, "Qty": qty, "Unit": unit, "Rate": rate,
-                         "Amount": round(qty * rate, 2), "Remarks": remark or None}]
+                        {"Item": item, "Qty": qty, "Rate": rate, "Amount": round(qty * rate, 2)}]
                     st.session_state.gver = ver + 1
                     st.rerun()
+    # Enter moves item -> qty -> rate; Enter in rate adds the item and returns to the item box
+    components.html("""<script>
+const doc = window.parent.document;
+if (!doc.__groNav) {
+  doc.__groNav = true;
+  const fields = f => [...f.querySelectorAll('input')].filter(i => i.offsetParent && !i.disabled);
+  const find = () => [...doc.querySelectorAll('[data-testid="stForm"]')].find(x => x.querySelector('input[aria-label="Unit rate"]'));
+  doc.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.closest) return;
+    const form = e.target.closest('[data-testid="stForm"]');
+    if (!form || !form.querySelector('input[aria-label="Unit rate"]')) return;
+    const list = fields(form), i = list.indexOf(e.target);
+    if (i < 0) return;
+    if (i === list.length - 1) {
+      setTimeout(() => { const f = find(); if (f) { const l = fields(f); if (l[0]) l[0].focus(); } }, 900);
+      return;
+    }
+    if (e.target.closest('[data-baseweb="select"]')) { setTimeout(() => list[i + 1].focus(), 120); return; }
+    e.preventDefault(); e.stopPropagation();
+    list[i + 1].focus();
+    if (list[i + 1].select) list[i + 1].select();
+  }, true);
+}
+</script>""", height=0)
     recent_box("Grocery", "grecent")
 
 def outside_food_page():
