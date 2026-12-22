@@ -1,5 +1,5 @@
 import io, json, uuid
-from datetime import date
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 from supabase import create_client
@@ -98,6 +98,7 @@ def split(base, amount, people):
         rows.append(row)
     return rows
 
+CATEGORIES = ["Buyer", "QC/Audit", "HO Staff", "Staff/Support", "Guest", "Buyer/Tech", "Buyer/Audit"]
 PURPOSES = ["Inspection", "Audit", "Visit", "Meeting", "Training", "Commercial", "Maintenance", "Official Work"]
 
 def common():
@@ -306,7 +307,7 @@ def master_page():
 GH = {"101", "102", "301", "302", "303", "304", "401", "402", "403", "404", "405", "406", "407", "408"}
 LISTED = GH | {"Bepza rest house", "A-Type"}
 MEALS = ["breakfast", "lunch", "snacks", "dinner"]
-STAY = {"name": "Guest Name", "role": "Work details", "brand": "Buyer / Brand / Dept", "room": "Room No.", "purpose": "Purpose",
+STAY = {"name": "Guest Name", "role": "Work details", "brand": "Buyer / Brand / Dept", "category": "Category Type", "room": "Room No.", "purpose": "Purpose",
         "in_date": "In Date", "out_date": "Out Date", "days": "Days (blank = auto)",
         "manual_cost": "Room Cost (outside stay only)", "remarks": "Remarks"}
 MEAL = {"date": "Date", "brand": "Buyer / Brand / Dept", "breakfast": "Breakfast", "lunch": "Lunch",
@@ -364,11 +365,7 @@ def grid(sb, role, table, rows, cols, month, brands):
         del st.session_state[f"{table}{month}"]
         st.rerun()
 
-def calculate(stay, meals, rate):
-    r = {k: float(rate.get(k) or 0) for k in RATE}
-    room_rate = r["rent"] + r["staff_salary"] + r["others"]
-    room_rate = room_rate / r["rooms"] / r["room_days"] if r["rooms"] and r["room_days"] else 0
-    s = frame(stay, STAY)
+def room_calc(s, room_rate):
     days, cost = [], []
     for x in s.itertuples():
         room = "" if pd.isna(x.room) else x.room.strip()
@@ -379,6 +376,18 @@ def calculate(stay, meals, rate):
         count = len(room.split(",")) if "," in room else int(room in GH)
         days.append(d)
         cost.append(x.manual_cost if pd.notna(x.manual_cost) else d * room_rate * count)
+    return days, cost
+
+def room_rate_of(rate):
+    r = {k: float(rate.get(k) or 0) for k in ("rent", "staff_salary", "others", "rooms", "room_days")}
+    return (r["rent"] + r["staff_salary"] + r["others"]) / r["rooms"] / r["room_days"] if r["rooms"] and r["room_days"] else 0
+
+def calculate(stay, meals, rate):
+    r = {k: float(rate.get(k) or 0) for k in RATE}
+    room_rate = r["rent"] + r["staff_salary"] + r["others"]
+    room_rate = room_rate / r["rooms"] / r["room_days"] if r["rooms"] and r["room_days"] else 0
+    s = frame(stay, STAY)
+    days, cost = room_calc(s, room_rate)
     s["room_days"], s["room_cost"] = days, cost
     m = frame(meals, MEAL)
     m[[*MEALS, "extra_food"]] = m[[*MEALS, "extra_food"]].fillna(0)
@@ -441,7 +450,7 @@ def read_excel(file):
             continue
         room = text(g("F"))
         typed = any(not str(f["Stay & meal"][f"{col}{i}"].value).startswith("=") for col in "JK")
-        stay.append({"name": text(g("B")), "role": text(g("C")), "brand": text(g("D")), "room": room,
+        stay.append({"name": text(g("B")), "purpose": text(g("C")), "brand": text(g("D")), "category": text(g("E")), "room": room,
                      "in_date": day(g("G")), "out_date": day(g("H")),
                      "days": None if room in LISTED else g("I"),
                      "manual_cost": g("K") if typed else None, "remarks": text(g("L"))})
@@ -461,26 +470,31 @@ def guest_pages(sb, role, fetch, brands):
     def of(table, month):
         return [r for r in fetch(table) if r["month"] == month]
 
+    def room_options(extra=()):
+        base = sorted(GH) + ["Bepza rest house", "A-Type", "Pakshey Hotel", "Other Hotel", "N/A"]
+        return base + sorted({x for x in extra if x and x not in base})
+
     def add_guest():
         with st.form("addstay", clear_on_submit=True):
             c1, c2 = st.columns(2)
-            brand = c1.selectbox("Buyer / Brand *", brands, index=None, placeholder="Select")
-            name = c2.text_input("Guest name *")
-            purpose = c1.selectbox("Purpose *", PURPOSES, index=None, accept_new_options=True, placeholder="Select")
-            work = c2.text_input("Work details")
-            room = c1.selectbox("Room / Location *", sorted(GH) + ["Bepza rest house", "A-Type", "Pakshey Hotel", "N/A"],
-                                index=None, accept_new_options=True, placeholder="Select or type")
-            cost = c2.number_input("Hotel cost (outside stay only)", min_value=0.0, step=100.0)
+            cat = c1.selectbox("Category *", CATEGORIES, index=None, placeholder="Buyer / QC / Guest ...")
+            brand = c2.selectbox("Buyer / Brand / Dept *", brands, index=None, placeholder="Select")
+            name = c1.text_input("Guest name *")
+            purpose = c2.selectbox("Purpose *", PURPOSES, index=None, accept_new_options=True, placeholder="Select or type")
+            rooms = st.multiselect("Room(s) *", room_options(), placeholder="Choose one or more rooms")
+            work = c1.text_input("Work details")
+            cost = c2.number_input("Outside stay cost (hotel / rest house, BDT)", min_value=0.0, step=100.0)
             d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY")
-            d2 = c2.date_input("Out date", date.today(), format="DD/MM/YYYY")
+            d2 = c2.date_input("Out date", date.today() + timedelta(days=1), format="DD/MM/YYYY")
             if st.form_submit_button("Check in guest", type="primary", use_container_width=True):
-                if not (brand and name.strip() and purpose and room) or d2 < d1:
+                if not (cat and brand and name.strip() and purpose and rooms) or d2 < d1:
                     st.error("Fill all * fields and check the dates.")
                     return
                 sb.table("adm_guest_stay").insert({
-                    "month": d1.isoformat()[:7], "name": name.strip(), "brand": brand, "purpose": purpose, "role": work,
-                    "room": room, "in_date": d1.isoformat(), "out_date": d2.isoformat(), "manual_cost": cost or None}).execute()
-                st.success(f"{name} checked in to {room}")
+                    "month": d1.isoformat()[:7], "name": name.strip(), "brand": brand, "category": cat,
+                    "purpose": purpose, "role": work, "room": ", ".join(rooms), "in_date": d1.isoformat(),
+                    "out_date": d2.isoformat(), "manual_cost": cost or None}).execute()
+                st.success(f"{name} checked in: {', '.join(rooms)}")
 
     def guest_meals_page():
         st.subheader("Daily guest meals")
@@ -561,12 +575,88 @@ def guest_pages(sb, role, fetch, brands):
             st.success("Saved")
 
     def stay_page():
-        st.subheader("Guest check-in")
-        if role != "viewer":
-            add_guest()
-        st.markdown("**Guest list of the month (edit or delete here)**")
+        st.subheader("Guest register")
         month = month_pick()
-        grid(sb, role, "adm_guest_stay", of("adm_guest_stay", month), STAY, month, brands)
+        rows = of("adm_guest_stay", month)
+        rate = (of("adm_month_rate", month) or [None])[0] if role != "entry" else None
+        df = frame(rows, STAY)
+        rr = room_rate_of(rate) if rate else 0
+        auto, _ = room_calc(df.assign(days=float("nan")), rr)
+        days, cost = room_calc(df, rr)
+        today = pd.Timestamp(date.today())
+        k = st.columns(4)
+        k[0].metric("Guests", len(df))
+        k[1].metric("Staying today", int(((df.in_date <= today) & (df.out_date >= today)).sum()))
+        k[2].metric("Room nights", f"{sum(days):,.0f}")
+        if rate:
+            k[3].metric("Room cost (BDT)", f"{sum(cost):,.0f}")
+        tabs = st.tabs((["Check-in"] if role != "viewer" else []) + ["Guest Register", "Room Board"])
+        if role != "viewer":
+            with tabs.pop(0):
+                add_guest()
+        with tabs[0]:
+            st.caption("Edit like Excel. Days and room cost are automatic. For a hotel or rest house type the amount in "
+                       "'Outside stay cost'. Add rows at the bottom, select a row and press Delete to remove it, "
+                       "then press Save.")
+            def opts(base, col):
+                return list(base) + sorted({x for x in df[col].dropna() if x not in base})
+            view = df.assign(days=days)
+            if rate:
+                view["room_cost"] = cost
+            order = ["name", "category", "brand", "purpose", "room", "in_date", "out_date", "days", "manual_cost"]
+            order += (["room_cost"] if rate else []) + ["remarks"]
+            conf = {"id": None, **{c: st.column_config.Column(STAY[c]) for c in order if c in STAY}}
+            conf.update(
+                category=st.column_config.SelectboxColumn("Category", options=opts(CATEGORIES, "category")),
+                brand=st.column_config.SelectboxColumn("Buyer / Brand / Dept", options=opts(brands, "brand")),
+                purpose=st.column_config.SelectboxColumn("Purpose", options=opts(PURPOSES, "purpose")),
+                room=st.column_config.SelectboxColumn("Room / Location", options=room_options(df.room.dropna())),
+                in_date=st.column_config.DateColumn("In", format="DD-MM-YY"),
+                out_date=st.column_config.DateColumn("Out", format="DD-MM-YY"),
+                days=st.column_config.NumberColumn("Days (auto)", min_value=0, step=1),
+                manual_cost=st.column_config.NumberColumn("Outside stay cost", min_value=0),
+                room_cost=st.column_config.NumberColumn("Room cost (auto)", format="%.0f"))
+            key = f"reg{month}"
+            new = st.data_editor(view[["id", *order]], column_config=conf, hide_index=True, key=key,
+                                 num_rows="dynamic" if role != "viewer" else "fixed",
+                                 disabled=True if role == "viewer" else ["room_cost"], use_container_width=True)
+            if role != "viewer" and st.button("Save register", type="primary", use_container_width=True):
+                auto_of = dict(zip(df.id, auto))
+                recs = [{c: clean(v) for c, v in r.items()} for r in new.to_dict("records")]
+                keep = {int(r["id"]) for r in recs if r["id"] is not None}
+                gone = set(df.id.astype(int)) - keep
+                if gone:
+                    sb.table("adm_guest_stay").delete().in_("id", list(gone)).execute()
+                old, add = [], []
+                for r in recs:
+                    row = {c: r[c] for c in order if c != "room_cost"}
+                    if r["id"] is not None:
+                        row["days"] = None if row["days"] == auto_of.get(r["id"]) else row["days"]
+                        old.append({**row, "id": int(r["id"]), "month": month})
+                    elif row["name"] or row["brand"]:
+                        add.append({**row, "month": month})
+                if old:
+                    sb.table("adm_guest_stay").upsert(old).execute()
+                if add:
+                    sb.table("adm_guest_stay").insert(add).execute()
+                st.session_state.pop(key, None)
+                st.rerun()
+        with tabs[1]:
+            d = st.date_input("Date", date.today(), format="DD/MM/YYYY", key="board").isoformat()
+            occ = {}
+            for r in fetch("adm_guest_stay"):
+                if r["in_date"] and r["out_date"] and r["in_date"] <= d <= r["out_date"]:
+                    for rm in str(r["room"]).replace(" ", "").split(","):
+                        occ.setdefault(rm, []).append(f'{r["name"]} ({r["brand"]})')
+            board = pd.DataFrame([{"Room": rm, "Status": "Occupied" if rm in occ else "Vacant",
+                                   "Guest": " | ".join(occ.get(rm, []))} for rm in sorted(GH)])
+            st.dataframe(board, hide_index=True, use_container_width=True)
+            other = {k: v for k, v in occ.items() if k not in GH}
+            if other:
+                st.markdown("**Outside / other locations**")
+                st.dataframe(pd.DataFrame([{"Location": k, "Guest": " | ".join(v)} for k, v in other.items()]),
+                             hide_index=True, use_container_width=True)
+            st.caption("Check-out day is counted as occupied.")
 
     def meal_page():
         st.subheader("Brand-wise Meal Entry")
@@ -630,7 +720,7 @@ def guest_pages(sb, role, fetch, brands):
             sb.table("adm_month_rate").insert({**rate, "month": month}).execute()
             st.success(f"Imported {len(stay)} guest rows and {len(meals)} meal rows.")
 
-    result = {"Guest Log": stay_page, "Daily Meals": guest_meals_page, "Monthly Register": register_page,
+    result = {"Guest Register": stay_page, "Daily Meals": guest_meals_page, "Monthly Register": register_page,
               "Brand Meals": meal_page}
     if role != "entry":
         result["Guest Summary"] = summary_page
@@ -652,7 +742,7 @@ def page(title, fn, *args):
 g = guest_pages(sb, role, fetch, names("buyer"))
 can_edit = role != "viewer"
 menu = {"Home": [page("Dashboard", dashboard_page)]}
-menu["Guest"] = [page(n, g[n]) for n in ["Guest Log", "Daily Meals", "Monthly Register", "Guest Summary", "Import Guest Excel"] if n in g]
+menu["Guest"] = [page(n, g[n]) for n in ["Guest Register", "Daily Meals", "Monthly Register", "Guest Summary", "Import Guest Excel"] if n in g]
 vehicle = [page(f"{k} Vehicle", trip_page, k) for k in VTYPES] if can_edit else []
 if can_edit:
     vehicle.append(page("Other Vehicle Cost", expense_page, ["Transport"]))
