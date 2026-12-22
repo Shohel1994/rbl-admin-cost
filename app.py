@@ -371,8 +371,8 @@ def room_calc(s, room_rate):
         room = "" if pd.isna(x.room) else x.room.strip()
         d = x.days
         if pd.isna(d):
-            ok = (room in LISTED or "," in room) and pd.notna(x.in_date) and pd.notna(x.out_date)
-            d = max(1, (x.out_date - x.in_date).days) if ok else 0
+            ok = (room in LISTED or "," in room) and pd.notna(x.in_date)
+            d = max(1, ((x.out_date if pd.notna(x.out_date) else pd.Timestamp(date.today())) - x.in_date).days) if ok else 0
         count = len(room.split(",")) if "," in room else int(room in GH)
         days.append(d)
         cost.append(x.manual_cost if pd.notna(x.manual_cost) else d * room_rate * count)
@@ -485,22 +485,40 @@ def guest_pages(sb, role, fetch, brands):
             work = c1.text_input("Work details")
             cost = c2.number_input("Outside stay cost (hotel / rest house, BDT)", min_value=0.0, step=100.0)
             d1 = c1.date_input("In date", date.today(), format="DD/MM/YYYY")
-            d2 = c2.date_input("Out date", date.today() + timedelta(days=1), format="DD/MM/YYYY")
+            d2 = c2.date_input("Out date (leave empty until the guest leaves)", value=None, format="DD/MM/YYYY")
             if st.form_submit_button("Check in guest", type="primary", use_container_width=True):
-                if not (cat and brand and name.strip() and purpose and rooms) or d2 < d1:
+                if not (cat and brand and name.strip() and purpose and rooms) or (d2 and d2 < d1):
                     st.error("Fill all * fields and check the dates.")
                     return
                 sb.table("adm_guest_stay").insert({
                     "month": d1.isoformat()[:7], "name": name.strip(), "brand": brand, "category": cat,
                     "purpose": purpose, "role": work, "room": ", ".join(rooms), "in_date": d1.isoformat(),
-                    "out_date": d2.isoformat(), "manual_cost": cost or None}).execute()
+                    "out_date": d2.isoformat() if d2 else None, "manual_cost": cost or None}).execute()
                 st.success(f"{name} checked in: {', '.join(rooms)}")
+
+    def checkout_guest():
+        st.markdown("**Check-out**")
+        inhouse = {r["id"]: r for r in fetch("adm_guest_stay") if r["in_date"] and not r["out_date"]}
+        if not inhouse:
+            st.caption("No guest is waiting for check-out.")
+            return
+        pick = st.selectbox("Guest leaving", list(inhouse), index=None, placeholder="Select guest",
+                            format_func=lambda i: f'{inhouse[i]["name"]} | {inhouse[i]["brand"]} | '
+                                                  f'Room {inhouse[i]["room"]} | in {inhouse[i]["in_date"]}')
+        out = st.date_input("Out date", date.today(), format="DD/MM/YYYY", key="outdate")
+        if pick and st.button("Confirm check-out", type="primary", use_container_width=True):
+            if out.isoformat() < inhouse[pick]["in_date"]:
+                st.error("Out date is before the in date.")
+                return
+            sb.table("adm_guest_stay").update({"out_date": out.isoformat()}).eq("id", pick).execute()
+            st.success(f'{inhouse[pick]["name"]} checked out')
+            st.rerun()
 
     def guest_meals_page():
         st.subheader("Daily guest meals")
         d = st.date_input("Date", date.today(), format="DD/MM/YYYY").isoformat()
         here = [r for r in fetch("adm_guest_stay")
-                if r["in_date"] and r["out_date"] and r["in_date"] <= d <= r["out_date"]]
+                if r["in_date"] and r["in_date"] <= d and (not r["out_date"] or d <= r["out_date"])]
         if not here:
             st.info("No guest on this date. Check in a guest first.")
             return
@@ -586,7 +604,7 @@ def guest_pages(sb, role, fetch, brands):
         today = pd.Timestamp(date.today())
         k = st.columns(4)
         k[0].metric("Guests", len(df))
-        k[1].metric("Staying today", int(((df.in_date <= today) & (df.out_date >= today)).sum()))
+        k[1].metric("Staying today", int(((df.in_date <= today) & (df.out_date.isna() | (df.out_date >= today))).sum()))
         k[2].metric("Room nights", f"{sum(days):,.0f}")
         if rate:
             k[3].metric("Room cost (BDT)", f"{sum(cost):,.0f}")
@@ -594,8 +612,10 @@ def guest_pages(sb, role, fetch, brands):
         if role != "viewer":
             with tabs.pop(0):
                 add_guest()
+                st.divider()
+                checkout_guest()
         with tabs[0]:
-            st.caption("Edit like Excel. Days and room cost are automatic. For a hotel or rest house type the amount in "
+            st.caption("Edit like Excel. Leave Out empty until the guest leaves; days are counted up to today meanwhile. Days and room cost are automatic. For a hotel or rest house type the amount in "
                        "'Outside stay cost'. Add rows at the bottom, select a row and press Delete to remove it, "
                        "then press Save.")
             def opts(base, col):
@@ -645,7 +665,7 @@ def guest_pages(sb, role, fetch, brands):
             d = st.date_input("Date", date.today(), format="DD/MM/YYYY", key="board").isoformat()
             occ = {}
             for r in fetch("adm_guest_stay"):
-                if r["in_date"] and r["out_date"] and r["in_date"] <= d <= r["out_date"]:
+                if r["in_date"] and r["in_date"] <= d and (not r["out_date"] or d <= r["out_date"]):
                     for rm in str(r["room"]).replace(" ", "").split(","):
                         occ.setdefault(rm, []).append(f'{r["name"]} ({r["brand"]})')
             board = pd.DataFrame([{"Room": rm, "Status": "Occupied" if rm in occ else "Vacant",
