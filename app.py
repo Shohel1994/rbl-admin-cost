@@ -80,7 +80,22 @@ def fetch(table, cols="*"):
             return rows
         start += 1000
 
-master, cats = fetch("adm_master"), fetch("adm_categories")
+@st.cache_data(ttl=300, show_spinner=False)
+def cached(table, _sb):
+    rows, start = [], 0
+    while True:
+        part = _sb.table(table).select("*").order("id").range(start, start + 999).execute().data
+        rows += part
+        if len(part) < 1000:
+            return rows
+        start += 1000
+
+@st.cache_data(ttl=300, show_spinner=False)
+def db_items(_sb):
+    data = _sb.table("adm_expenses").select("item").not_.is_("item", "null").order("id", desc=True).limit(1000).execute().data
+    return sorted({r["item"] for r in data})
+
+master, cats = cached("adm_master", sb), cached("adm_categories", sb)
 def names(kind):
     return sorted(m["name"] for m in master if m["kind"] == kind)
 ptype = {m["name"]: m["type"] for m in master if m["kind"] == "person"}
@@ -144,7 +159,7 @@ def trip_page(kind):
         with st.form(f"veh{kind}", clear_on_submit=True):
             new_name = st.text_input("Vehicle name / number")
             if st.form_submit_button("Add vehicle") and new_name.strip():
-                sb.table("adm_master").insert({"kind": "vehicle", "name": new_name.strip(), "type": kind}).execute()
+                sb.table("adm_master").insert({"kind": "vehicle", "name": new_name.strip(), "type": kind}).execute(); st.cache_data.clear()
                 st.rerun()
     with st.form(f"trip{kind}", clear_on_submit=True):
         base = common()
@@ -187,11 +202,48 @@ def recent_box(sub, key, limit=15):
     if not rows:
         st.caption("Nothing saved yet.")
         return
-    df = pd.DataFrame(rows).rename(columns=str.title)
+    df = pd.DataFrame(rows)
+    if sub == "Grocery":
+        df["Rate"] = (df.amount.astype(float) / df.qty.astype(float)).round(2)
+        df["Category"] = df.purpose.str.replace("Groceries - ", "", regex=False)
+        df = df[["id", "date", "Category", "item", "qty", "Rate", "amount"]]
+    df = df.rename(columns=str.title)
     ev = st.dataframe(df, hide_index=True, use_container_width=True, on_select="rerun",
-                      selection_mode="multi-row", key=key, column_config={"Id": None})
+                      selection_mode="multi-row", key=key, height=320 if limit > 20 else None,
+                      column_config={"Id": None})
     if role == "admin" and ev.selection.rows and st.button("Delete selected entries", key=key + "del"):
         sb.table("adm_expenses").delete().in_("id", [int(rows[i]["id"]) for i in ev.selection.rows]).execute()
+        st.rerun()
+
+@st.fragment
+def grocery_grid(d, target, choices):
+    ver = st.session_state.setdefault("gver", 0)
+    n = 20
+    blank = pd.DataFrame({"Item": pd.Series([None] * n, dtype="string"),
+                          "Qty": [float("nan")] * n, "Rate": [float("nan")] * n})
+    edited = st.data_editor(
+        blank, hide_index=True, num_rows="dynamic", use_container_width=True, key=f"ggrid{ver}",
+        column_config={"Item": st.column_config.SelectboxColumn("Item", options=choices, width="large"),
+                       "Qty": st.column_config.NumberColumn("Qty", min_value=0.0, format="%g"),
+                       "Rate": st.column_config.NumberColumn("Unit rate", min_value=0.0, format="%.2f")})
+    ok = edited.dropna(subset=["Item", "Qty", "Rate"])
+    ok = ok[(ok.Qty > 0) & (ok.Rate > 0)].assign(Amount=lambda x: (x.Qty * x.Rate).round(2))
+    started = edited[edited.Item.notna() | edited.Qty.notna() | edited.Rate.notna()]
+    if len(started) > len(ok):
+        st.warning(f"{len(started) - len(ok)} row(s) are incomplete and will not be saved.")
+    c1, c2 = st.columns(2)
+    c1.metric("Items", len(ok))
+    c2.metric("Total (BDT)", f"{ok.Amount.sum():,.2f}")
+    if not ok.empty:
+        st.dataframe(ok, hide_index=True, use_container_width=True,
+                     column_config={"Amount": st.column_config.NumberColumn(format="%.2f")})
+    if st.button("Save all", type="primary", use_container_width=True, disabled=ok.empty):
+        rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")], "purpose": f"Groceries - {target}",
+                 "item": r.Item, "qty": float(r.Qty), "amount": float(r.Amount)} for r in ok.itertuples()]
+        sb.table("adm_expenses").insert(rows).execute()
+        st.session_state.gver = ver + 1
+        st.cache_data.clear()
+        st.toast(f"Saved {len(rows)} items, BDT {ok.Amount.sum():,.2f}")
         st.rerun()
 
 def groceries_page():
@@ -199,69 +251,17 @@ def groceries_page():
     c1, c2 = st.columns([1, 2])
     d = c1.date_input("Date", date.today(), format="DD/MM/YYYY", key="gdate")
     target = c2.radio("Purchased for", ["Buyer, QC & Guest", "HOD"], horizontal=True, key="gfor")
-    extra = sb.table("adm_expenses").select("item").not_.is_("item", "null").order("id", desc=True).limit(1000).execute().data
-    choices = sorted(set(GROCERY) | {r["item"] for r in extra}, key=str.casefold)
-    ver = st.session_state.setdefault("gver", 0)
-    cart = st.session_state.setdefault("gcart", [])
-    form_area, table_area = st.container(), st.container()
-
-    with table_area:
-        st.markdown("**Items to save**")
-        df = pd.DataFrame(cart, columns=["Item", "Qty", "Rate", "Amount"])
-        edited = st.data_editor(df, hide_index=True, num_rows="dynamic", disabled=True, use_container_width=True,
-                                key=f"gcart{ver}", column_config={"Amount": st.column_config.NumberColumn(format="%.2f")})
-        total = float(edited["Amount"].sum())
-        st.markdown(f"**Grid total: BDT {total:,.2f}**  ({len(edited)} items)")
-        st.caption("To remove an item select its row and press Delete.")
-        if st.button("Save all entries", type="primary", use_container_width=True, disabled=edited.empty):
-            rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")],
-                     "purpose": f"Groceries - {target}", "item": r.Item, "qty": float(r.Qty),
-                     "amount": round(float(r.Amount), 2)} for r in edited.itertuples()]
-            sb.table("adm_expenses").insert(rows).execute()
-            st.session_state.gcart, st.session_state.gver = [], ver + 1
-            st.toast(f"Saved {len(rows)} items, BDT {total:,.2f}")
+    extra = st.session_state.setdefault("gextra", [])
+    choices = sorted(set(GROCERY) | set(db_items(sb)) | set(extra), key=str.casefold)
+    st.caption("Fill many rows, then press Save all once. Click the Item cell and type to search. Use Tab to move right.")
+    grocery_grid(d, target, choices)
+    with st.expander("Item not in the list?"):
+        n1, n2 = st.columns([3, 1])
+        new = n1.text_input("New item name", key=f"gnew{len(extra)}", label_visibility="collapsed", placeholder="New item name")
+        if n2.button("Add item", use_container_width=True) and new.strip():
+            extra.append(new.strip())
             st.rerun()
-
-    with form_area:
-        with st.form("gadd", clear_on_submit=True):
-            f = st.columns([4, 1, 1])
-            item = f[0].selectbox("Item (type to search)", choices, index=None, accept_new_options=True,
-                                  placeholder="Type item name...")
-            qty = f[1].number_input("Qty", min_value=0.0, value=1.0, step=0.5)
-            rate = f[2].number_input("Unit rate", min_value=0.0, step=1.0)
-            if st.form_submit_button("Add item (Enter)", use_container_width=True):
-                if not item or qty <= 0 or rate <= 0:
-                    st.error("Select an item and enter qty and rate.")
-                else:
-                    st.session_state.gcart = edited.to_dict("records") + [
-                        {"Item": item, "Qty": qty, "Rate": rate, "Amount": round(qty * rate, 2)}]
-                    st.session_state.gver = ver + 1
-                    st.rerun()
-    # Enter moves item -> qty -> rate; Enter in rate adds the item and returns to the item box
-    components.html("""<script>
-const doc = window.parent.document;
-if (!doc.__groNav) {
-  doc.__groNav = true;
-  const fields = f => [...f.querySelectorAll('input')].filter(i => i.offsetParent && !i.disabled);
-  const find = () => [...doc.querySelectorAll('[data-testid="stForm"]')].find(x => x.querySelector('input[aria-label="Unit rate"]'));
-  doc.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || !e.target.closest) return;
-    const form = e.target.closest('[data-testid="stForm"]');
-    if (!form || !form.querySelector('input[aria-label="Unit rate"]')) return;
-    const list = fields(form), i = list.indexOf(e.target);
-    if (i < 0) return;
-    if (i === list.length - 1) {
-      setTimeout(() => { const f = find(); if (f) { const l = fields(f); if (l[0]) l[0].focus(); } }, 900);
-      return;
-    }
-    if (e.target.closest('[data-baseweb="select"]')) { setTimeout(() => list[i + 1].focus(), 120); return; }
-    e.preventDefault(); e.stopPropagation();
-    list[i + 1].focus();
-    if (list[i + 1].select) list[i + 1].select();
-  }, true);
-}
-</script>""", height=0)
-    recent_box("Grocery", "grecent")
+    recent_box("Grocery", "grecent", 40)
 
 def outside_food_page():
     st.subheader("Outside food purchase")
@@ -315,7 +315,7 @@ def food_salary_page():
             todo = [e for e in entries if e[0] and e[2] > 0]
             for who, sub, amt in todo:
                 if who not in ptype:
-                    sb.table("adm_master").insert({"kind": "person", "name": who, "type": "Cook"}).execute()
+                    sb.table("adm_master").insert({"kind": "person", "name": who, "type": "Cook"}).execute(); st.cache_data.clear()
             rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", sub)], "amount": amt, "person": who,
                      "person_type": "Cook", "purpose": f"Salary {month}"} for who, sub, amt in todo]
             if rows:
@@ -426,7 +426,7 @@ def master_page():
             ok = name.strip()
         if st.form_submit_button("Add") and ok:
             try:
-                sb.table(table).insert(row).execute()
+                sb.table(table).insert(row).execute(); st.cache_data.clear()
                 st.success("Added")
             except Exception as e:
                 st.error(f"Not added (it may already exist): {e}")
@@ -488,7 +488,7 @@ def grid(sb, role, table, rows, cols, month, brands):
         if old:
             sb.table(table).upsert(old).execute()
         if add:
-            sb.table(table).insert(add).execute()
+            sb.table(table).insert(add).execute(); st.cache_data.clear()
         del st.session_state[f"{table}{month}"]
         st.rerun()
 
@@ -934,10 +934,10 @@ def guest_pages(sb, role, fetch, brands):
                 return
             rate, stay, meals = read_excel(file)
             for b in sorted({r["brand"] for r in stay + meals if r["brand"]} - set(brands)):
-                sb.table("adm_master").insert({"kind": "buyer", "name": b}).execute()
+                sb.table("adm_master").insert({"kind": "buyer", "name": b}).execute(); st.cache_data.clear()
             for table, rows in [("adm_guest_stay", stay), ("adm_brand_meal", meals)]:
                 if rows:
-                    sb.table(table).insert([{**r, "month": month} for r in rows]).execute()
+                    sb.table(table).insert([{**r, "month": month} for r in rows]).execute(); st.cache_data.clear()
             sb.table("adm_month_rate").insert({**rate, "month": month}).execute()
             st.success(f"Imported {len(stay)} guest rows and {len(meals)} meal rows.")
 
