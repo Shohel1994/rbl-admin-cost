@@ -215,35 +215,90 @@ def recent_box(sub, key, limit=15):
         sb.table("adm_expenses").delete().in_("id", [int(rows[i]["id"]) for i in ev.selection.rows]).execute()
         st.rerun()
 
+GRID_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+:root{--fg:#222;--line:rgba(128,128,128,.45);--soft:rgba(128,128,128,.14)}
+body{margin:0;color:var(--fg);font:15px sans-serif;background:transparent}
+table{width:100%;border-collapse:collapse}th{font-size:13px;text-align:left;padding:4px;opacity:.75}
+td{padding:3px}input{width:100%;box-sizing:border-box;font-size:16px;padding:8px;color:var(--fg);background:var(--soft);
+border:1px solid var(--line);border-radius:6px}input:focus{outline:2px solid #D9A441}
+.am{text-align:right;padding-right:8px;white-space:nowrap}.num{text-align:right}
+button{font-size:15px;padding:6px 12px;color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.bar{display:flex;justify-content:space-between;align-items:center;padding:8px 2px}
+</style></head><body>
+<table><thead><tr><th style="width:46%">Item (type to search)</th><th>Qty</th><th>Unit rate</th><th class="am">Amount</th><th></th></tr></thead>
+<tbody id="tb"></tbody></table>
+<div class="bar"><button id="add">+ Add row</button><b id="tot">Total: 0.00</b></div>
+<datalist id="dl"></datalist>
+<script>
+const send = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data || {}), "*");
+const tb = document.getElementById("tb"), num = v => parseFloat(String(v).replace(/,/g, "")) || 0;
+const fit = () => send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 8});
+function theme(){ try { const cs = window.parent.getComputedStyle(window.parent.document.querySelector(".stApp"));
+  document.documentElement.style.setProperty("--fg", cs.color); document.body.style.fontFamily = cs.fontFamily; } catch (e) {} }
+function calc(){ let t = 0; for (const tr of tb.rows) { const a = num(tr.querySelector(".qt").value) * num(tr.querySelector(".rt").value);
+  tr.querySelector(".am").textContent = a.toFixed(2); t += a; } document.getElementById("tot").textContent = "Total: " + t.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+function push(){ const rows = []; for (const tr of tb.rows) { const r = [".it", ".qt", ".rt"].map(c => tr.querySelector(c).value.trim());
+  if (r.some(x => x)) rows.push(r); } send("streamlit:setComponentValue", {value: rows, dataType: "json"}); }
+function addRow(){ const tr = tb.insertRow();
+  tr.innerHTML = '<td><input class="it" list="dl" placeholder="Item"></td><td><input class="qt num" inputmode="decimal" placeholder="Qty"></td>' +
+   '<td><input class="rt num" inputmode="decimal" placeholder="Rate"></td><td class="am">0.00</td><td><button tabindex="-1">×</button></td>';
+  const [it, qt, rt] = [".it", ".qt", ".rt"].map(c => tr.querySelector(c)), list = [it, qt, rt];
+  list.forEach((el, i) => {
+    el.addEventListener("focus", () => el.select());
+    el.addEventListener("input", calc);
+    el.addEventListener("change", push);
+    el.addEventListener("keydown", e => {
+      if (e.key !== "Enter") return;
+      if (i === 0) { setTimeout(() => qt.focus(), 40); return; }
+      e.preventDefault();
+      if (i === 1) { rt.focus(); return; }
+      if (!tr.nextElementSibling) addRow();
+      tr.nextElementSibling.querySelector(".it").focus(); push(); fit();
+    });
+  });
+  tr.querySelector("button").onclick = () => { if (tb.rows.length > 1) tr.remove(); calc(); push(); fit(); };
+  fit(); return tr; }
+document.getElementById("add").onclick = () => { addRow().querySelector(".it").focus(); };
+let ready = false;
+window.addEventListener("message", e => {
+  if (e.data.type !== "streamlit:render") return;
+  document.getElementById("dl").innerHTML = (e.data.args.items || []).map(x => "<option>" + x.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</option>").join("");
+  if (!ready) { ready = true; theme(); for (let i = 0; i < 12; i++) addRow(); fit(); }
+});
+send("streamlit:componentReady", {apiVersion: 1});
+</script></body></html>"""
+
+def grocery_component():
+    import pathlib, tempfile
+    folder = pathlib.Path(tempfile.gettempdir()) / "rbl_grocery_grid"
+    folder.mkdir(exist_ok=True)
+    page = folder / "index.html"
+    if not page.exists() or page.read_text(encoding="utf-8") != GRID_HTML:
+        page.write_text(GRID_HTML, encoding="utf-8")
+    return components.declare_component("rbl_grocery_grid", path=str(folder))
+
 @st.fragment
-def grocery_grid(d, target, choices):
+def grocery_grid(d, target, choices, comp):
     ver = st.session_state.setdefault("gver", 0)
-    n = 20
-    blank = pd.DataFrame({"Item": pd.Series([None] * n, dtype="string"),
-                          "Qty": [float("nan")] * n, "Rate": [float("nan")] * n})
-    edited = st.data_editor(
-        blank, hide_index=True, num_rows="dynamic", use_container_width=True, key=f"ggrid{ver}",
-        column_config={"Item": st.column_config.SelectboxColumn("Item", options=choices, width="large"),
-                       "Qty": st.column_config.NumberColumn("Qty", min_value=0.0, format="%g"),
-                       "Rate": st.column_config.NumberColumn("Unit rate", min_value=0.0, format="%.2f")})
-    ok = edited.dropna(subset=["Item", "Qty", "Rate"])
-    ok = ok[(ok.Qty > 0) & (ok.Rate > 0)].assign(Amount=lambda x: (x.Qty * x.Rate).round(2))
-    started = edited[edited.Item.notna() | edited.Qty.notna() | edited.Rate.notna()]
-    if len(started) > len(ok):
-        st.warning(f"{len(started) - len(ok)} row(s) are incomplete and will not be saved.")
-    c1, c2 = st.columns(2)
-    c1.metric("Items", len(ok))
-    c2.metric("Total (BDT)", f"{ok.Amount.sum():,.2f}")
-    if not ok.empty:
-        st.dataframe(ok, hide_index=True, use_container_width=True,
-                     column_config={"Amount": st.column_config.NumberColumn(format="%.2f")})
-    if st.button("Save all", type="primary", use_container_width=True, disabled=ok.empty):
+    value = comp(items=choices, key=f"gg{ver}", default=[]) or []
+    ok = []
+    for item, q, r in value:
+        try:
+            q, r = float(q.replace(",", "")), float(r.replace(",", ""))
+        except ValueError:
+            continue
+        if item and q > 0 and r > 0:
+            ok.append((item, q, r))
+    total = sum(q * r for _, q, r in ok)
+    if len(value) > len(ok):
+        st.warning(f"{len(value) - len(ok)} row(s) are incomplete and will not be saved.")
+    if st.button(f"Save all  ({len(ok)} items, BDT {total:,.2f})", type="primary", use_container_width=True, disabled=not ok):
         rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")], "purpose": f"Groceries - {target}",
-                 "item": r.Item, "qty": float(r.Qty), "amount": float(r.Amount)} for r in ok.itertuples()]
+                 "item": i, "qty": q, "amount": round(q * r, 2)} for i, q, r in ok]
         sb.table("adm_expenses").insert(rows).execute()
         st.session_state.gver = ver + 1
         st.cache_data.clear()
-        st.toast(f"Saved {len(rows)} items, BDT {ok.Amount.sum():,.2f}")
+        st.toast(f"Saved {len(rows)} items, BDT {total:,.2f}")
         st.rerun()
 
 def groceries_page():
@@ -251,16 +306,9 @@ def groceries_page():
     c1, c2 = st.columns([1, 2])
     d = c1.date_input("Date", date.today(), format="DD/MM/YYYY", key="gdate")
     target = c2.radio("Purchased for", ["Buyer, QC & Guest", "HOD"], horizontal=True, key="gfor")
-    extra = st.session_state.setdefault("gextra", [])
-    choices = sorted(set(GROCERY) | set(db_items(sb)) | set(extra), key=str.casefold)
-    st.caption("Fill many rows, then press Save all once. Click the Item cell and type to search. Use Tab to move right.")
-    grocery_grid(d, target, choices)
-    with st.expander("Item not in the list?"):
-        n1, n2 = st.columns([3, 1])
-        new = n1.text_input("New item name", key=f"gnew{len(extra)}", label_visibility="collapsed", placeholder="New item name")
-        if n2.button("Add item", use_container_width=True) and new.strip():
-            extra.append(new.strip())
-            st.rerun()
+    choices = sorted(set(GROCERY) | set(db_items(sb)), key=str.casefold)
+    st.caption("Type the item, press Enter for Qty, Enter for Rate, Enter again for the next row. New item names can be typed freely.")
+    grocery_grid(d, target, choices, grocery_component())
     recent_box("Grocery", "grecent", 40)
 
 def outside_food_page():
