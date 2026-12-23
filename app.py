@@ -206,8 +206,8 @@ def recent_box(sub, key, limit=15):
     if sub == "Grocery":
         df["Rate"] = (df.amount.astype(float) / df.qty.astype(float)).round(2)
         df["Category"] = df.purpose.str.replace("Groceries - ", "", regex=False)
-        df = df[["id", "date", "Category", "item", "qty", "Rate", "amount"]]
-    df = df.rename(columns=str.title)
+        df = df[["id", "date", "Category", "item", "qty", "Rate", "amount", "note"]]
+    df = df.rename(columns=str.title).rename(columns={"Note": "Remarks"})
     ev = st.dataframe(df, hide_index=True, use_container_width=True, on_select="rerun",
                       selection_mode="multi-row", key=key, height=320 if limit > 20 else None,
                       column_config={"Id": None})
@@ -216,53 +216,73 @@ def recent_box(sub, key, limit=15):
         st.rerun()
 
 GRID_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
-:root{--fg:#222;--line:rgba(128,128,128,.45);--soft:rgba(128,128,128,.14)}
+:root{--fg:#222;--bg:#fff;--line:rgba(128,128,128,.45);--soft:rgba(128,128,128,.14)}
 body{margin:0;color:var(--fg);font:15px sans-serif;background:transparent}
-table{width:100%;border-collapse:collapse}th{font-size:13px;text-align:left;padding:4px;opacity:.75}
-td{padding:3px}input{width:100%;box-sizing:border-box;font-size:16px;padding:8px;color:var(--fg);background:var(--soft);
-border:1px solid var(--line);border-radius:6px}input:focus{outline:2px solid #D9A441}
-.am{text-align:right;padding-right:8px;white-space:nowrap}.num{text-align:right}
+.wrap{overflow-x:auto}table{width:100%;min-width:640px;border-collapse:collapse}
+th{font-size:13px;text-align:left;padding:4px;opacity:.75}td{padding:3px}
+input{width:100%;box-sizing:border-box;font-size:16px;padding:8px;color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:6px}
+input:focus{outline:2px solid #D9A441}.am{text-align:right;padding-right:8px;white-space:nowrap}.num{text-align:right}
 button{font-size:15px;padding:6px 12px;color:var(--fg);background:var(--soft);border:1px solid var(--line);border-radius:6px;cursor:pointer}
 .bar{display:flex;justify-content:space-between;align-items:center;padding:8px 2px}
+#pop{position:absolute;z-index:9;display:none;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;max-height:215px;overflow:auto;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+#pop div{padding:7px 10px;cursor:pointer}#pop div.on{background:#D9A441;color:#000}
 </style></head><body>
-<table><thead><tr><th style="width:46%">Item (type to search)</th><th>Qty</th><th>Unit rate</th><th class="am">Amount</th><th></th></tr></thead>
-<tbody id="tb"></tbody></table>
-<div class="bar"><button id="add">+ Add row</button><b id="tot">Total: 0.00</b></div>
-<datalist id="dl"></datalist>
+<div class="wrap"><table><thead><tr><th style="width:34%">Item (type to search)</th><th style="width:10%">Qty</th><th style="width:13%">Unit rate</th>
+<th class="am" style="width:12%">Amount</th><th>Remarks (optional)</th><th style="width:34px"></th></tr></thead><tbody id="tb"></tbody></table></div>
+<div class="bar"><button id="add">+ Add row</button><b id="tot">Total: 0.00</b></div><div id="pop"></div>
 <script>
 const send = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data || {}), "*");
-const tb = document.getElementById("tb"), num = v => parseFloat(String(v).replace(/,/g, "")) || 0;
+const tb = document.getElementById("tb"), pop = document.getElementById("pop"), num = v => parseFloat(String(v).replace(/,/g, "")) || 0;
+let items = [], matches = [], idx = -1;
 const fit = () => send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 8});
 function theme(){ try { const cs = window.parent.getComputedStyle(window.parent.document.querySelector(".stApp"));
-  document.documentElement.style.setProperty("--fg", cs.color); document.body.style.fontFamily = cs.fontFamily; } catch (e) {} }
+  const r = document.documentElement.style; r.setProperty("--fg", cs.color);
+  if (!/rgba\(0, 0, 0, 0\)|transparent/.test(cs.backgroundColor)) r.setProperty("--bg", cs.backgroundColor);
+  document.body.style.fontFamily = cs.fontFamily; } catch (e) {} }
 function calc(){ let t = 0; for (const tr of tb.rows) { const a = num(tr.querySelector(".qt").value) * num(tr.querySelector(".rt").value);
-  tr.querySelector(".am").textContent = a.toFixed(2); t += a; } document.getElementById("tot").textContent = "Total: " + t.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
-function push(){ const rows = []; for (const tr of tb.rows) { const r = [".it", ".qt", ".rt"].map(c => tr.querySelector(c).value.trim());
+  tr.querySelector(".am").textContent = a.toFixed(2); t += a; }
+  document.getElementById("tot").textContent = "Total: " + t.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+function push(){ const rows = []; for (const tr of tb.rows) { const r = [".it", ".qt", ".rt", ".rm"].map(c => tr.querySelector(c).value.trim());
   if (r.some(x => x)) rows.push(r); } send("streamlit:setComponentValue", {value: rows, dataType: "json"}); }
+function hide(){ pop.style.display = "none"; matches = []; idx = -1; document.body.style.paddingBottom = "0"; fit(); }
+function show(el){ const q = el.value.trim().toLowerCase(); if (!q) return hide();
+  const rank = x => { x = x.toLowerCase(); return x === q ? 0 : x.startsWith(q) ? 1 : x.includes(q) ? 2 : 9; };
+  matches = items.filter(x => rank(x) < 9).sort((a, b) => rank(a) - rank(b)).slice(0, 8); idx = -1;
+  if (!matches.length) return hide();
+  pop.innerHTML = ""; matches.forEach((m, i) => { const d = document.createElement("div"); d.textContent = m;
+    d.onmousedown = e => { e.preventDefault(); el.value = m; hide(); calc(); push(); el.closest("tr").querySelector(".qt").focus(); }; pop.appendChild(d); });
+  const r = el.getBoundingClientRect(); pop.style.left = (r.left + scrollX) + "px"; pop.style.top = (r.bottom + scrollY + 2) + "px";
+  pop.style.width = r.width + "px"; pop.style.display = "block"; document.body.style.paddingBottom = "235px"; fit(); }
+function mark(){ [...pop.children].forEach((d, i) => d.classList.toggle("on", i === idx)); if (pop.children[idx]) pop.children[idx].scrollIntoView({block: "nearest"}); }
 function addRow(){ const tr = tb.insertRow();
-  tr.innerHTML = '<td><input class="it" list="dl" placeholder="Item"></td><td><input class="qt num" inputmode="decimal" placeholder="Qty"></td>' +
-   '<td><input class="rt num" inputmode="decimal" placeholder="Rate"></td><td class="am">0.00</td><td><button tabindex="-1">×</button></td>';
-  const [it, qt, rt] = [".it", ".qt", ".rt"].map(c => tr.querySelector(c)), list = [it, qt, rt];
-  list.forEach((el, i) => {
-    el.addEventListener("focus", () => el.select());
-    el.addEventListener("input", calc);
-    el.addEventListener("change", push);
-    el.addEventListener("keydown", e => {
-      if (e.key !== "Enter") return;
-      if (i === 0) { setTimeout(() => qt.focus(), 40); return; }
-      e.preventDefault();
-      if (i === 1) { rt.focus(); return; }
-      if (!tr.nextElementSibling) addRow();
-      tr.nextElementSibling.querySelector(".it").focus(); push(); fit();
-    });
+  tr.innerHTML = '<td><input class="it" autocomplete="off" placeholder="Item"></td><td><input class="qt num" inputmode="decimal" placeholder="Qty"></td>' +
+   '<td><input class="rt num" inputmode="decimal" placeholder="Rate"></td><td class="am">0.00</td><td><input class="rm" autocomplete="off"></td><td><button tabindex="-1">×</button></td>';
+  const [it, qt, rt, rm] = [".it", ".qt", ".rt", ".rm"].map(c => tr.querySelector(c));
+  const next = () => { if (!tr.nextElementSibling) addRow(); tr.nextElementSibling.querySelector(".it").focus(); push(); fit(); };
+  [it, qt, rt, rm].forEach(el => { el.addEventListener("focus", () => el.select()); el.addEventListener("input", calc); el.addEventListener("change", push); });
+  it.addEventListener("input", () => show(it));
+  it.addEventListener("blur", () => setTimeout(hide, 150));
+  it.addEventListener("keydown", e => {
+    const open = pop.style.display === "block";
+    if (e.key === "ArrowDown" && open) { e.preventDefault(); idx = Math.min(idx + 1, matches.length - 1); mark(); }
+    else if (e.key === "ArrowUp" && open) { e.preventDefault(); idx = Math.max(idx - 1, 0); mark(); }
+    else if (e.key === "Escape") hide();
+    else if (e.key === "Enter" || e.key === "Tab") {
+      if (open && matches.length) it.value = matches[idx >= 0 ? idx : 0];
+      hide(); calc(); push();
+      if (e.key === "Enter") { e.preventDefault(); qt.focus(); }
+    }
   });
+  qt.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); rt.focus(); } });
+  rt.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); next(); } });
+  rm.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); next(); } });
   tr.querySelector("button").onclick = () => { if (tb.rows.length > 1) tr.remove(); calc(); push(); fit(); };
   fit(); return tr; }
 document.getElementById("add").onclick = () => { addRow().querySelector(".it").focus(); };
 let ready = false;
 window.addEventListener("message", e => {
   if (e.data.type !== "streamlit:render") return;
-  document.getElementById("dl").innerHTML = (e.data.args.items || []).map(x => "<option>" + x.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</option>").join("");
+  items = e.data.args.items || [];
   if (!ready) { ready = true; theme(); for (let i = 0; i < 12; i++) addRow(); fit(); }
 });
 send("streamlit:componentReady", {apiVersion: 1});
@@ -282,19 +302,19 @@ def grocery_grid(d, target, choices, comp):
     ver = st.session_state.setdefault("gver", 0)
     value = comp(items=choices, key=f"gg{ver}", default=[]) or []
     ok = []
-    for item, q, r in value:
+    for item, q, r, note in value:
         try:
             q, r = float(q.replace(",", "")), float(r.replace(",", ""))
         except ValueError:
             continue
         if item and q > 0 and r > 0:
-            ok.append((item, q, r))
-    total = sum(q * r for _, q, r in ok)
+            ok.append((item, q, r, note))
+    total = sum(q * r for _, q, r, _n in ok)
     if len(value) > len(ok):
         st.warning(f"{len(value) - len(ok)} row(s) are incomplete and will not be saved.")
     if st.button(f"Save all  ({len(ok)} items, BDT {total:,.2f})", type="primary", use_container_width=True, disabled=not ok):
         rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", "Grocery")], "purpose": f"Groceries - {target}",
-                 "item": i, "qty": q, "amount": round(q * r, 2)} for i, q, r in ok]
+                 "item": i, "qty": q, "amount": round(q * r, 2), "note": n or None} for i, q, r, n in ok]
         sb.table("adm_expenses").insert(rows).execute()
         st.session_state.gver = ver + 1
         st.cache_data.clear()
@@ -307,7 +327,7 @@ def groceries_page():
     d = c1.date_input("Date", date.today(), format="DD/MM/YYYY", key="gdate")
     target = c2.radio("Purchased for", ["Buyer, QC & Guest", "HOD"], horizontal=True, key="gfor")
     choices = sorted(set(GROCERY) | set(db_items(sb)), key=str.casefold)
-    st.caption("Type the item, press Enter for Qty, Enter for Rate, Enter again for the next row. New item names can be typed freely.")
+    st.caption("Type the item and press Enter (picks the top match) - Qty - Enter - Rate - Enter - next row. Press Tab from Rate to use Remarks. New names can be typed freely.")
     grocery_grid(d, target, choices, grocery_component())
     recent_box("Grocery", "grecent", 40)
 
@@ -373,6 +393,111 @@ def food_salary_page():
                 st.error("Choose a person and enter an amount.")
     for _, sub in staff:
         recent_box(sub, f"srecent{sub}", 5)
+
+def pdf_report(title, period, by_type, details, total):
+    import re
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    styles = getSampleStyleSheet()
+    small = ParagraphStyle("small", parent=styles["BodyText"], fontSize=8, leading=10)
+
+    def plain(v):  # the PDF font has no Bengali glyphs, so Bengali text is left out (Excel keeps it)
+        t = re.sub(r"\(\s*[^\x00-\x7f]+\s*\)", "", str(v))
+        return re.sub(r"[^\x00-\x7f]", "", t).strip()
+
+    def table(df, widths, numeric=()):
+        data = [list(df.columns)]
+        for row in df.itertuples(index=False):
+            line = []
+            for col, v in zip(df.columns, row):
+                if pd.isna(v):
+                    line.append("")
+                elif col in numeric:
+                    line.append(f"{v:g}" if col == "Qty" else f"{v:,.2f}")
+                else:
+                    line.append(Paragraph(escape(plain(v)), small))
+            data.append(line)
+        t = Table(data, colWidths=widths, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F3D4C")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#BBBBBB")), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F1F5F6")])]
+            + [("ALIGN", (i, 0), (i, -1), "RIGHT") for i, c in enumerate(df.columns) if c in numeric]))
+        return t
+
+    def footer(canvas, doc):
+        canvas.setFont("Helvetica", 8)
+        canvas.drawRightString(812, 15, f"Page {doc.page}")
+
+    out = io.BytesIO()
+    doc = SimpleDocTemplate(out, pagesize=landscape(A4), leftMargin=30, rightMargin=30, topMargin=30, bottomMargin=30)
+    story = [Paragraph("Renaissance Barind Ltd.", styles["Title"]),
+             Paragraph("Ishwardi EPZ, Pakshi, Pabna", styles["Normal"]), Spacer(1, 6),
+             Paragraph(f"<b>{escape(title)}:</b> {escape(period)}", styles["Heading3"]),
+             table(by_type, [200, 100], numeric=("Amount",)), Spacer(1, 6),
+             Paragraph(f"<b>Grand total: BDT {total:,.2f}</b>", styles["Normal"]), Spacer(1, 10),
+             table(details, [55, 70, 100, 200, 45, 55, 65, 192], numeric=("Qty", "Rate", "Amount"))]
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return out.getvalue()
+
+def food_report_page():
+    st.subheader("Food report")
+    today = date.today()
+    c1, c2 = st.columns(2)
+    d1 = c1.date_input("From", today.replace(day=1), format="DD/MM/YYYY", key="fr1")
+    d2 = c2.date_input("To", today, format="DD/MM/YYYY", key="fr2")
+    ids = [c["id"] for c in cats if c["khat"] == "Food"]
+    rows, start = [], 0
+    while True:
+        part = sb.table("adm_expenses").select("id,date,purpose,item,qty,amount,person,note,adm_categories(sub)") \
+            .in_("category_id", ids).gte("date", d1.isoformat()).lte("date", d2.isoformat()) \
+            .order("date").order("id").range(start, start + 999).execute().data
+        rows += part
+        if len(part) < 1000:
+            break
+        start += 1000
+    if not rows:
+        st.info("No food entries in this period.")
+        return
+    df = pd.DataFrame(rows)
+    df["Type"] = df.adm_categories.str["sub"]
+    df["For"] = df.purpose.fillna("").str.replace("Groceries - ", "", regex=False)
+    df["Item / Description"] = df["item"].where(df["item"].notna(), df["person"])
+    df["amount"], df["qty"] = df.amount.astype(float), df.qty.astype(float)
+    df["Rate"] = (df.amount / df.qty).where(df.qty > 0).round(2)
+    f1, f2 = st.columns(2)
+    types = f1.multiselect("Type", sorted(df.Type.unique()))
+    fors = f2.multiselect("For", sorted(x for x in df["For"].unique() if x))
+    if types:
+        df = df[df.Type.isin(types)]
+    if fors:
+        df = df[df["For"].isin(fors)]
+    if df.empty:
+        st.info("Nothing matches these filters.")
+        return
+    df["Date"] = pd.to_datetime(df.date).dt.strftime("%d/%m/%Y")
+    details = df[["Date", "Type", "For", "Item / Description", "qty", "Rate", "amount", "note"]].rename(
+        columns={"qty": "Qty", "amount": "Amount", "note": "Remarks"})
+    by_type = df.groupby("Type", as_index=False).amount.sum().rename(columns={"amount": "Amount"})
+    by_item = df[df.qty > 0].groupby("Item / Description", as_index=False)[["qty", "amount"]].sum() \
+        .sort_values("amount", ascending=False).rename(columns={"qty": "Qty", "amount": "Amount"})
+    by_day = df.groupby("Date", as_index=False, sort=False).amount.sum().rename(columns={"amount": "Amount"})
+    total = float(df.amount.sum())
+    m1, m2 = st.columns(2)
+    m1.metric("Total (BDT)", f"{total:,.2f}")
+    m2.metric("Entries", len(df))
+    st.dataframe(by_type, hide_index=True, use_container_width=True)
+    st.dataframe(details, hide_index=True, use_container_width=True)
+    period = f"{d1:%d/%m/%Y} to {d2:%d/%m/%Y}"
+    x, w = st.columns(2)
+    x.download_button("Download Excel", excel({"Details": details, "By Type": by_type, "Item-wise": by_item, "Date-wise": by_day}),
+                      f"Food_report_{d1}_{d2}.xlsx", use_container_width=True)
+    w.download_button("Download PDF", pdf_report("Food Cost Report", period, by_type, details, total),
+                      f"Food_report_{d1}_{d2}.pdf", use_container_width=True, mime="application/pdf")
 
 def dashboard_page():
     st.subheader(f"This month: {date.today():%B %Y}")
@@ -1019,8 +1144,7 @@ menu["Vehicle"] = vehicle + [page("Vehicle Cost Details", report_page, "Transpor
 food = [page("Groceries", groceries_page), page("Outside Food", outside_food_page)] if can_edit else []
 if role == "admin":
     food.append(page("Food Staff Salary", food_salary_page))
-if food:
-    menu["Food"] = food
+menu["Food"] = food + [page("Food Report", food_report_page)]
 if can_edit:
     menu["Other Cost"] = [page("Stay and Other Cost", expense_page, ["Accommodation", "Guest House", "Others"])]
 menu["Reports"] = [page("All Reports", report_page), page("Food Cost Details", report_page, "Food")]
