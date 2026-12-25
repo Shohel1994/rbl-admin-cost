@@ -754,6 +754,17 @@ def grid(sb, role, table, rows, cols, month, brands):
 RATE_DEFAULTS = {"rent": 105322, "staff_salary": 30000, "others": 10000, "rooms": 14, "room_days": 10,
                  "breakfast": 85, "lunch": 185, "snacks": 100, "dinner": 136,
                  "cook_salary": 72000, "meals_served": 0, "transport": 592130, "share": 0.35}
+ZERO_OK = {"others", "share", "meals_served"}  # these may really be 0
+
+def with_defaults(row):
+    """A saved 0 (or empty) in a cost that cannot be 0 falls back to the workbook value"""
+    out = dict(row)
+    for k, v in RATE_DEFAULTS.items():
+        val = row.get(k)
+        if val is None or (not val and k not in ZERO_OK):
+            out[k] = v
+    return out
+
 RATE_SECTIONS = [("A. Guest house fixed cost", ["rent", "staff_salary", "others", "rooms", "room_days"]),
                  ("B. Meal rate card (per person per meal)", MEALS),
                  ("C. Cook team cost", ["cook_salary", "meals_served"]),
@@ -1178,6 +1189,7 @@ def guest_pages(sb, role, fetch, brands):
         extra = of("adm_brand_meal", month)
         use_auto = st.checkbox("Include auto-filled meals of guests in house", value=not extra, key=f"auto{month}")
         named = meal_rows(month) if use_auto else []
+        base = with_defaults(base)
         if not saved:
             base = {**base, "meals_served": 0}
         if role == "admin":
@@ -1201,6 +1213,7 @@ def guest_pages(sb, role, fetch, brands):
         if not saved:
             st.caption("This month uses the same cost settings as the last month. Open Cost settings and press Save to change them.")
             saved = [{**base, "month": month}]
+        saved[0] = with_defaults(saved[0])
         share = float(saved[0].get("share") or 0)
         saved[0]["share"] = share / 100 if share > 1 else share  # an old value like 30 means 30%
         if extra and named:
