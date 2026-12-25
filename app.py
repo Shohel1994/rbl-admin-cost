@@ -936,7 +936,7 @@ def guest_pages(sb, role, fetch, brands):
             st.rerun()
 
     def meal_history(d):
-        with st.expander(f"Date-wise meal history of {d[:7]}"):
+        with st.expander(f"Edited meals of {d[:7]} (guests not listed ate all 4 meals)"):
             stays = {r["id"]: r for r in fetch("adm_guest_stay")}
             hist = [{"Date": r["date"], "Room": stays[r["stay_id"]]["room"], "Guest": stays[r["stay_id"]]["name"],
                      "Brand": stays[r["stay_id"]]["brand"], **{MEAL[c]: int(r[c]) for c in MEALS}}
@@ -974,7 +974,8 @@ def guest_pages(sb, role, fetch, brands):
         c2.metric("Vacant rooms", len(GH - used))
         st.caption("Vacant: " + (", ".join(sorted(GH - used)) or "none"))
         saved = {r["stay_id"]: r for r in fetch("adm_guest_meal") if r["date"] == d}
-        tick = role != "viewer" and st.checkbox("Tick all meals for guests not yet saved", key=f"all{d}")
+        tick = True
+        st.caption("All 4 meals are auto-filled for every guest in the house. Untick what a guest did not eat, then press Save meals.")
         df = pd.DataFrame([{"id": r["id"], "Date": d, "Room": r["room"], "Guest": r["name"], "Brand": r["brand"],
                             **{MEAL[c]: saved.get(r["id"], {}).get(c, tick) for c in MEALS}}
                            for r in sorted(here, key=lambda x: str(x["room"]))])
@@ -985,26 +986,40 @@ def guest_pages(sb, role, fetch, brands):
             col.metric(MEAL[meal], int(new[MEAL[meal]].sum()))
         if role != "viewer" and st.button("Save meals", type="primary", use_container_width=True):
             rows = [{"stay_id": int(x["id"]), "date": d, **{c: bool(x[MEAL[c]]) for c in MEALS}}
-                    for x in new.to_dict("records")]
+                    for x in new.to_dict("records")
+                    if int(x["id"]) in saved or not all(x[MEAL[c]] for c in MEALS)]
             sb.table("adm_guest_meal").upsert(rows, on_conflict="stay_id,date").execute()
             st.success("Saved")
         meal_history(d)
 
+    def day_meals(month):
+        """One row per guest per day (check-in to check-out, up to today): all 4 meals unless edited"""
+        first = date.fromisoformat(month + "-01")
+        last = (pd.Timestamp(first) + pd.offsets.MonthEnd(0)).date()
+        edits = {(r["stay_id"], r["date"]): r for r in fetch("adm_guest_meal") if r["date"][:7] == month}
+        out = []
+        for g in fetch("adm_guest_stay"):
+            if not g["in_date"]:
+                continue
+            start = max(date.fromisoformat(g["in_date"]), first)
+            end = min(date.fromisoformat(g["out_date"]) if g["out_date"] else date.today(), last, date.today())
+            for k in range((end - start).days + 1):
+                day = (start + timedelta(days=k)).isoformat()
+                e = edits.get((g["id"], day))
+                out.append({"stay": g, "date": day, **{c: int(e[c]) if e else 1 for c in MEALS}})
+        return out
+
     def meal_rows(month):
-        stays = {r["id"]: r for r in fetch("adm_guest_stay")}
-        return [{"date": r["date"], "brand": stays[r["stay_id"]]["brand"], "remarks": stays[r["stay_id"]]["name"],
-                 "extra_food": 0, **{c: int(r[c]) for c in MEALS}}
-                for r in fetch("adm_guest_meal") if r["date"][:7] == month]
+        return [{"date": x["date"], "brand": x["stay"]["brand"], "remarks": x["stay"]["name"], "extra_food": 0,
+                 **{c: x[c] for c in MEALS}} for x in day_meals(month)]
 
     def register_page():
         st.subheader("Monthly guest register")
         month = month_pick()
-        stays = {r["id"]: r for r in fetch("adm_guest_stay")}
-        rows = [{"Brand": stays[r["stay_id"]]["brand"], "Guest": stays[r["stay_id"]]["name"],
-                 "Room": stays[r["stay_id"]]["room"], **{MEAL[c]: int(r[c]) for c in MEALS}}
-                for r in fetch("adm_guest_meal") if r["date"][:7] == month]
+        rows = [{"Brand": x["stay"]["brand"], "Guest": x["stay"]["name"], "Room": x["stay"]["room"],
+                 **{MEAL[c]: x[c] for c in MEALS}} for x in day_meals(month)]
         if not rows:
-            st.info("No guest meals saved for this month.")
+            st.info("No guest stayed in this month.")
             return
         df = pd.DataFrame(rows)
         cols = [MEAL[c] for c in MEALS]
@@ -1146,16 +1161,61 @@ def guest_pages(sb, role, fetch, brands):
         month = month_pick()
         grid(sb, role, "adm_brand_meal", of("adm_brand_meal", month), MEAL, month, brands)
 
+    def month_costs(month):
+        first, last = f"{month}-01", pd.Period(month).end_time.date().isoformat()
+        rows, start = [], 0
+        while True:
+            part = sb.table("adm_expenses").select("amount,vehicle,purpose,note,adm_categories(khat,sub)") \
+                .gte("date", first).lte("date", last).order("id").range(start, start + 999).execute().data
+            rows += part
+            if len(part) < 1000:
+                return rows
+            start += 1000
+
     def summary_page():
         st.subheader("Guest Cost Summary")
         month = month_pick()
         saved = of("adm_month_rate", month)
         everything = fetch("adm_month_rate")
         base = saved[0] if saved else (max(everything, key=lambda r: r["month"]) if everything else {"rooms": 14, "room_days": 10})
+        extra = of("adm_brand_meal", month)
+        use_auto = st.checkbox("Include auto-filled meals of guests in house", value=not extra, key=f"auto{month}")
+        named = meal_rows(month) if use_auto else []
+        counts = {c: sum(int(r.get(c) or 0) for r in extra + named) for c in MEALS}
+        if not saved:
+            base = {**base, "meals_served": 0}
+        if role == "admin" and st.button("Fill rates from this month's entries", use_container_width=True):
+            rows = month_costs(month)
+            def tot(test):
+                return sum(float(r["amount"]) for r in rows if test(r["adm_categories"]["khat"], r["adm_categories"]["sub"], r))
+            fill = {
+                "rent": tot(lambda k, u, r: (k, u) == ("Accommodation", "Guest House Rent")),
+                "staff_salary": tot(lambda k, u, r: (k, u) == ("Guest House", "Staff Salary")),
+                "others": tot(lambda k, u, r: k == "Guest House" and u != "Staff Salary"),
+                "cook_salary": tot(lambda k, u, r: k == "Food" and u.endswith("Salary")),
+                "transport": tot(lambda k, u, r: k == "Transport" and vtype.get(r["vehicle"]) == "HiAce")}
+            food = tot(lambda k, u, r: k == "Food" and u in ("Grocery", "Outside Food") and (
+                (r["purpose"] or "").endswith("Buyer, QC & Guest") or (r["note"] or "").startswith("Buyer, QC & Guest")))
+            meals_total = sum(counts.values())
+            per_meal = food / meals_total if meals_total else 0
+            avg = sum(counts[c] * float(base.get(c) or 0) for c in MEALS) / meals_total if meals_total else 0
+            if per_meal and avg:  # keep the same slot proportions, scale so the food cost matches the actual spend
+                fill.update({c: round(float(base.get(c) or 0) * per_meal / avg, 2) for c in MEALS})
+            for k, v in fill.items():
+                st.session_state[f"{k}{month}"] = float(v)
+            st.session_state[f"src{month}"] = pd.DataFrame([
+                ("House rent", fill["rent"]), ("Guest house staff salary", fill["staff_salary"]),
+                ("Other guest house costs", fill["others"]), ("Cook team salary", fill["cook_salary"]),
+                ("HiAce transport (all costs)", fill["transport"]), ("Food bought for Buyer/QC/Guest", food),
+                ("Total meals", meals_total), ("Actual food cost per meal", round(per_meal, 2))], columns=["From this month's entries", "Value"])
+        if f"src{month}" in st.session_state:
+            st.dataframe(st.session_state[f"src{month}"], hide_index=True, use_container_width=True)
+            st.caption("The rate boxes below are filled from these entries. Check them, change if needed, then press Save rates. "
+                       "Buyer/QC share is not calculated, set it yourself.")
         if role == "admin":
-            with st.expander("Monthly cost rates", expanded=not saved):
+            with st.expander("Monthly cost rates", expanded=not saved or f"src{month}" in st.session_state):
                 with st.form(f"rate{month}"):
-                    values = {k: st.number_input(label, value=float(base.get(k) or 0), format="%.2f", key=f"{k}{month}")
+                    values = {k: st.number_input(label, step=1.0, format="%.2f", key=f"{k}{month}", **({} if f"{k}{month}" in st.session_state else {"value": float(base.get(k) or 0)}))
                               for k, label in RATE.items()}
                     if st.form_submit_button("Save rates"):
                         sb.table("adm_month_rate").upsert({"month": month, **values}, on_conflict="month").execute()
@@ -1163,7 +1223,6 @@ def guest_pages(sb, role, fetch, brands):
         if not saved:
             st.info("Save this month's rates to see the summary.")
             return
-        extra, named = of("adm_brand_meal", month), meal_rows(month)
         if extra and named:
             st.warning("This month has both guest meals and group meals. Make sure none is entered twice.")
         t, s, m = calculate(of("adm_guest_stay", month), extra + named, saved[0])
@@ -1174,6 +1233,23 @@ def guest_pages(sb, role, fetch, brands):
         if served and served != meals:
             st.warning(f"Rate setting has {served:,.0f} meals but entries have {meals:,.0f}, "
                        "so cook and transport cost are not fully allocated.")
+        rate, all_meals = saved[0], (served or meals)
+        cook = float(rate["cook_salary"] or 0) / all_meals if all_meals else 0
+        move = float(rate["transport"] or 0) * float(rate["share"] or 0) / all_meals if all_meals else 0
+        food = sum(float(rate[c] or 0) for c in MEALS)
+        days_in_month = pd.Period(month).days_in_month
+        st.markdown("**Rate card (automatic)**")
+        r1 = st.columns(4)
+        r1[0].metric("Room rate per day", f"{room_rate_of(rate):,.2f}")
+        r1[1].metric("Cook cost per meal", f"{cook:,.2f}")
+        r1[2].metric("Transport per meal", f"{move:,.2f}")
+        r1[3].metric("Full day all-in", f"{food + 4 * (cook + move):,.2f}")
+        r2 = st.columns(4)
+        r2[0].metric("Full day food only", f"{food:,.2f}")
+        r2[1].metric("Avg meals per day", f"{all_meals / days_in_month:,.1f}")
+        r2[2].metric("Cook cost per day", f"{float(rate['cook_salary'] or 0) / days_in_month:,.2f}")
+        r2[3].metric("Transport per day", f"{float(rate['transport'] or 0) * float(rate['share'] or 0) / days_in_month:,.2f}")
+        st.caption("Full day all-in = 4 meals of food + 4 x (cook + transport per meal).")
         total = t.sum(numeric_only=True).to_dict()
         t = pd.concat([t, pd.DataFrame([{"Buyer / Brand / Dept": "TOTAL", **total}])], ignore_index=True)
         st.dataframe(t.round(2), hide_index=True)
