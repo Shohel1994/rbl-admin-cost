@@ -751,6 +751,14 @@ def grid(sb, role, table, rows, cols, month, brands):
         del st.session_state[f"{table}{month}"]
         st.rerun()
 
+RATE_DEFAULTS = {"rent": 105322, "staff_salary": 30000, "others": 10000, "rooms": 14, "room_days": 10,
+                 "breakfast": 85, "lunch": 185, "snacks": 100, "dinner": 136,
+                 "cook_salary": 72000, "meals_served": 0, "transport": 592130, "share": 0.35}
+RATE_SECTIONS = [("A. Guest house fixed cost", ["rent", "staff_salary", "others", "rooms", "room_days"]),
+                 ("B. Meal rate card (per person per meal)", MEALS),
+                 ("C. Cook team cost", ["cook_salary", "meals_served"]),
+                 ("D. Transport cost (Buyer / QC share)", ["transport", "share"])]
+
 def room_calc(s, room_rate):
     days, cost = [], []
     for x in s.itertuples():
@@ -1161,68 +1169,33 @@ def guest_pages(sb, role, fetch, brands):
         month = month_pick()
         grid(sb, role, "adm_brand_meal", of("adm_brand_meal", month), MEAL, month, brands)
 
-    def month_costs(month):
-        first, last = f"{month}-01", pd.Period(month).end_time.date().isoformat()
-        rows, start = [], 0
-        while True:
-            part = sb.table("adm_expenses").select("amount,vehicle,purpose,note,adm_categories(khat,sub)") \
-                .gte("date", first).lte("date", last).order("id").range(start, start + 999).execute().data
-            rows += part
-            if len(part) < 1000:
-                return rows
-            start += 1000
-
     def summary_page():
         st.subheader("Guest Cost Summary")
         month = month_pick()
         saved = of("adm_month_rate", month)
         everything = fetch("adm_month_rate")
-        base = saved[0] if saved else (max(everything, key=lambda r: r["month"]) if everything else {"rooms": 14, "room_days": 10})
+        base = saved[0] if saved else (max(everything, key=lambda r: r["month"]) if everything else RATE_DEFAULTS)
         extra = of("adm_brand_meal", month)
         use_auto = st.checkbox("Include auto-filled meals of guests in house", value=not extra, key=f"auto{month}")
         named = meal_rows(month) if use_auto else []
-        counts = {c: sum(int(r.get(c) or 0) for r in extra + named) for c in MEALS}
         if not saved:
             base = {**base, "meals_served": 0}
-        if role == "admin" and st.button("Fill rates from this month's entries", use_container_width=True):
-            rows = month_costs(month)
-            def tot(test):
-                return sum(float(r["amount"]) for r in rows if test(r["adm_categories"]["khat"], r["adm_categories"]["sub"], r))
-            fill = {
-                "rent": tot(lambda k, u, r: (k, u) == ("Accommodation", "Guest House Rent")),
-                "staff_salary": tot(lambda k, u, r: (k, u) == ("Guest House", "Staff Salary")),
-                "others": tot(lambda k, u, r: k == "Guest House" and u != "Staff Salary"),
-                "cook_salary": tot(lambda k, u, r: k == "Food" and u.endswith("Salary")),
-                "transport": tot(lambda k, u, r: k == "Transport" and vtype.get(r["vehicle"]) == "HiAce")}
-            food = tot(lambda k, u, r: k == "Food" and u in ("Grocery", "Outside Food") and (
-                (r["purpose"] or "").endswith("Buyer, QC & Guest") or (r["note"] or "").startswith("Buyer, QC & Guest")))
-            meals_total = sum(counts.values())
-            per_meal = food / meals_total if meals_total else 0
-            avg = sum(counts[c] * float(base.get(c) or 0) for c in MEALS) / meals_total if meals_total else 0
-            if per_meal and avg:  # keep the same slot proportions, scale so the food cost matches the actual spend
-                fill.update({c: round(float(base.get(c) or 0) * per_meal / avg, 2) for c in MEALS})
-            for k, v in fill.items():
-                st.session_state[f"{k}{month}"] = float(v)
-            st.session_state[f"src{month}"] = pd.DataFrame([
-                ("House rent", fill["rent"]), ("Guest house staff salary", fill["staff_salary"]),
-                ("Other guest house costs", fill["others"]), ("Cook team salary", fill["cook_salary"]),
-                ("HiAce transport (all costs)", fill["transport"]), ("Food bought for Buyer/QC/Guest", food),
-                ("Total meals", meals_total), ("Actual food cost per meal", round(per_meal, 2))], columns=["From this month's entries", "Value"])
-        if f"src{month}" in st.session_state:
-            st.dataframe(st.session_state[f"src{month}"], hide_index=True, use_container_width=True)
-            st.caption("The rate boxes below are filled from these entries. Check them, change if needed, then press Save rates. "
-                       "Buyer/QC share is not calculated, set it yourself.")
         if role == "admin":
-            with st.expander("Monthly cost rates", expanded=not saved or f"src{month}" in st.session_state):
+            with st.expander("Cost settings (same as your Excel Cost sheet, edit when needed)"):
                 with st.form(f"rate{month}"):
-                    values = {k: st.number_input(label, step=1.0, format="%.2f", key=f"{k}{month}", **({} if f"{k}{month}" in st.session_state else {"value": float(base.get(k) or 0)}))
-                              for k, label in RATE.items()}
-                    if st.form_submit_button("Save rates"):
+                    values = {}
+                    for title, keys in RATE_SECTIONS:
+                        st.markdown(f"**{title}**")
+                        cols = st.columns(2)
+                        for i, k in enumerate(keys):
+                            values[k] = cols[i % 2].number_input(RATE[k], step=1.0, format="%.2f", key=f"{k}{month}",
+                                                                 value=float(base.get(k) or 0))
+                    if st.form_submit_button("Save settings", type="primary", use_container_width=True):
                         sb.table("adm_month_rate").upsert({"month": month, **values}, on_conflict="month").execute()
                         st.rerun()
         if not saved:
-            st.info("Save this month's rates to see the summary.")
-            return
+            st.caption("This month uses the same cost settings as the last month. Open Cost settings and press Save to change them.")
+            saved = [{**base, "month": month}]
         if extra and named:
             st.warning("This month has both guest meals and group meals. Make sure none is entered twice.")
         t, s, m = calculate(of("adm_guest_stay", month), extra + named, saved[0])
@@ -1238,7 +1211,12 @@ def guest_pages(sb, role, fetch, brands):
         move = float(rate["transport"] or 0) * float(rate["share"] or 0) / all_meals if all_meals else 0
         food = sum(float(rate[c] or 0) for c in MEALS)
         days_in_month = pd.Period(month).days_in_month
-        st.markdown("**Rate card (automatic)**")
+        st.markdown("**Cost sheet (automatic)**")
+        fixed = sum(float(rate[k] or 0) for k in ("rent", "staff_salary", "others"))
+        r0 = st.columns(3)
+        r0[0].metric("Total monthly fixed cost", f"{fixed:,.2f}")
+        r0[1].metric("Monthly cost per room", f"{fixed / float(rate['rooms'] or 1):,.2f}")
+        r0[2].metric("Transport (Buyer/QC share)", f"{float(rate['transport'] or 0) * float(rate['share'] or 0):,.2f}")
         r1 = st.columns(4)
         r1[0].metric("Room rate per day", f"{room_rate_of(rate):,.2f}")
         r1[1].metric("Cook cost per meal", f"{cook:,.2f}")
