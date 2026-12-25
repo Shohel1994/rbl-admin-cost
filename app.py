@@ -634,7 +634,7 @@ def hod_meal_body(hods):
         if people:
             sb.table("adm_hod_meal").upsert([{"date": d, "person": p, **{x: p in sel[x] for x in sel}} for p in people],
                                             on_conflict="date,person").execute()
-        gone = [p for p in saved if p not in people]
+        gone = [p for p in saved if p in hods and p not in people]  # keep meals of deleted HODs
         if gone:
             sb.table("adm_hod_meal").delete().eq("date", d).in_("person", gone).execute()
         st.toast("Saved")
@@ -677,9 +677,104 @@ def hod_payment_page():
             sb.table("adm_hod_payment").delete().in_("id", [int(rows[i]["id"]) for i in ev.selection.rows]).execute()
             st.rerun()
 
+def hod_info():
+    """HOD details keyed by name (table adm_hod_info, see hod.sql)"""
+    try:
+        return {r["name"]: r for r in sb.table("adm_hod_info").select("*").execute().data}
+    except Exception:
+        st.warning("Run hod.sql in Supabase to see HOD details.")
+        return {}
+
+def hod_names(info):
+    hods = [n for n in names("person") if ptype.get(n) == "HOD"]
+    return sorted(hods, key=lambda n: (info.get(n, {}).get("sl") or 9999, n))
+
+def save_hod_list(rows, old_names):
+    """rows = [(old name or None, new name, designation)]; returns an error message, or None when saved"""
+    finals = [new for _, new, _ in rows]
+    if len(finals) != len(set(finals)):
+        return "The same name is written twice."
+    used = {r["person"] for t in ("adm_hod_meal", "adm_hod_payment") for r in fetch(t)}
+    for old, new, _ in rows:
+        if old and old != new and (new in ptype or new in used):
+            return f"'{new}' already exists, so '{old}' was not renamed."
+        if not old and new in ptype and ptype[new] != "HOD":
+            return f"'{new}' is already in Setup as {ptype[new]}."
+    for name in set(old_names) - {old for old, _, _ in rows}:  # deleted rows; past meals and payments stay
+        sb.table("adm_master").delete().eq("kind", "person").eq("name", name).execute()
+        sb.table("adm_hod_info").delete().eq("name", name).execute()
+    for sl, (old, new, designation) in enumerate(rows, 1):
+        if old and old != new:  # carry the history to the new name
+            sb.table("adm_master").update({"name": new}).eq("kind", "person").eq("name", old).execute()
+            for t in ("adm_hod_meal", "adm_hod_payment"):
+                sb.table(t).update({"person": new}).eq("person", old).execute()
+            sb.table("adm_hod_info").delete().eq("name", old).execute()
+        elif not old and new not in ptype:
+            sb.table("adm_master").insert({"kind": "person", "name": new, "type": "HOD"}).execute()
+        sb.table("adm_hod_info").upsert({"name": new, "sl": sl, "designation": designation or None},
+                                        on_conflict="name").execute()
+    return None
+
+def hod_list_page():
+    st.subheader("HOD list")
+    info = hod_info()
+    hods = hod_names(info)
+    df = pd.DataFrame([{"old": n, "name": n, "designation": info.get(n, {}).get("designation") or ""} for n in hods],
+                      columns=["old", "name", "designation"])
+    st.metric("Total HOD", len(df))
+    conf = {"old": None, "name": "Name", "designation": "Designation"}
+    if role == "viewer":
+        st.dataframe(df, column_config=conf, hide_index=True, use_container_width=True)
+    else:
+        st.caption("Edit: click a cell and type. Add: use the empty row at the bottom. "
+                   "Delete: tick the box on the left of the row and press Delete. Then press Save.")
+        ver = st.session_state.setdefault("hodver", 0)
+        new = st.data_editor(df, column_config=conf, num_rows="dynamic", hide_index=True, use_container_width=True,
+                             height=38 + 35 * (len(df) + 2), key=f"hodlist{ver}")
+        if st.button("Save", type="primary", use_container_width=True):
+            text = lambda v: "" if pd.isna(v) else str(v).strip()
+            rows = [(text(r["old"]) or None, text(r["name"]), text(r["designation"])) for r in new.to_dict("records")]
+            if any(old and not name for old, name, _ in rows):
+                st.error("A name is empty. To remove someone, delete the whole row.")
+            else:
+                error = save_hod_list([r for r in rows if r[1]], hods)
+                if error:
+                    st.error(error)
+                else:
+                    st.session_state.hodver = ver + 1
+                    st.cache_data.clear()
+                    st.toast("Saved")
+                    st.rerun()
+    if len(df):
+        out = df[["name", "designation"]].rename(columns={"name": "Name", "designation": "Designation"})
+        st.download_button("Download Excel", excel({"HOD List": out}), "HOD_list.xlsx", use_container_width=True)
+
+def hod_account_excel(month_title, header, table, others):
+    """One sheet: month totals on top, HOD account table below"""
+    wb = openpyxl.load_workbook(io.BytesIO(excel({"HOD Account": table, **others})))
+    ws = wb["HOD Account"]
+    top = len(header) + 3
+    ws.insert_rows(1, top)
+    ws["A1"] = f"Renaissance Barind Ltd. - HOD Meal Account, {month_title}"
+    ws["A1"].font = Font(bold=True, size=14, color="0F3D4C")
+    for i, (label, value) in enumerate(header, 3):
+        ws.cell(i, 2, label).font = Font(bold=True)
+        ws.cell(i, 3, value).number_format = "#,##0" if label == "Total meals" else "#,##0.00"
+    ws.column_dimensions["B"].width = 34
+    ws.freeze_panes = ws.cell(top + 2, 3)
+    for cell in ws[ws.max_row]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="D9A441")
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
 def hod_summary_page():
     from collections import defaultdict
-    st.subheader("HOD mess summary")
+    st.subheader("HOD mess account")
     c1, c2, c3 = st.columns(3)
     y = c1.number_input("Year", 2025, 2040, date.today().year)
     mo = c2.selectbox("Month", range(1, 13), index=date.today().month - 1)
@@ -688,41 +783,58 @@ def hod_summary_page():
     meals, costs, pays = fetch("adm_hod_meal"), fetch("adm_hod_cost"), fetch("adm_hod_payment")
     ym = lambda r: r["date"][:7]
     eaten, month_meals, month_cost, paid = defaultdict(int), defaultdict(int), defaultdict(float), defaultdict(float)
+    groceries, outside = defaultdict(float), defaultdict(float)
     for r in meals:
         if r["lunch"]:
             eaten[(r["person"], ym(r))] += 1
             month_meals[ym(r)] += 1
     for r in costs:
         month_cost[ym(r)] += float(r["amount"])
+        (groceries if r["kind"] == "Groceries" else outside)[ym(r)] += float(r["amount"])
     for r in pays:
         paid[(r["person"], ym(r))] += float(r["amount"])
     rate = lambda m: month_cost[m] / month_meals[m] if month_meals[m] else 0
     payable = lambda p, m: eaten[(p, m)] * max(rate(m) - subsidy, 0)
     before = sorted({m for _, m in [*eaten, *paid]} | set(month_cost)) 
     before = [m for m in before if m < month]
+    info = hod_info()
+    hods = hod_names(info)
+    hods += sorted({p for p, _ in [*eaten, *paid]} - set(hods))  # old entries of people no longer listed
     rows = []
-    for p in sorted({p for p, _ in [*eaten, *paid]}):
+    listed = set(hod_names(info))
+    for p in hods:
         opening = sum(paid[(p, m)] - payable(p, m) for m in before)
         n, got = eaten[(p, month)], paid[(p, month)]
         cost, aid = n * rate(month), n * min(subsidy, rate(month))
-        close = opening + got - (cost - aid)
-        if n or got or abs(opening) > 0.005:
-            rows.append({"HOD": p, "Meals": n, "Meal cost": cost, "Company subsidy": aid, "HOD payable": cost - aid,
-                         "Previous balance (+advance / -due)": opening, "Paid this month": got,
-                         "Due": max(-close, 0), "Advance": max(close, 0)})
+        close = round(opening + got - (cost - aid), 2)
+        if p not in listed and not n and not got and abs(opening) < 0.005:
+            continue  # deleted and nothing left to settle
+        rows.append({"SL": len(rows) + 1, "HOD": p, "Designation": info.get(p, {}).get("designation") or "",
+                     "Meals": n, "Meal rate": rate(month), "Meal cost": cost, "Company subsidy": aid,
+                     "HOD payable": cost - aid, "Previous balance (+advance / -due)": opening,
+                     "Paid this month": got, "Due": -close if close < 0 else 0.0, "Advance": close if close > 0 else 0.0})
+    header = [("Groceries cost (BDT)", groceries[month]), ("Outside food cost (BDT)", outside[month]),
+              ("Total mess cost (BDT)", month_cost[month]), ("Total meals", month_meals[month]),
+              ("Meal rate (BDT)", rate(month)), ("Subsidy per meal (BDT)", min(subsidy, rate(month))),
+              ("Net rate for HOD (BDT)", max(rate(month) - subsidy, 0)),
+              ("Total company subsidy (BDT)", month_meals[month] * min(subsidy, rate(month)))]
+    for start in (0, 4):
+        for col, (label, value) in zip(st.columns(4), header[start:start + 4]):
+            col.metric(label, f"{value:,.0f}" if label == "Total meals" else f"{value:,.2f}")
+    if month_cost[month] and not month_meals[month]:
+        st.warning("There are purchases but no meals this month, so the cost is not shared to anyone.")
     table = pd.DataFrame(rows)
-    k = st.columns(4)
-    k[0].metric("Total mess cost (BDT)", f"{month_cost[month]:,.2f}")
-    k[1].metric("Total meals", month_meals[month])
-    k[2].metric("Cost per meal", f"{rate(month):,.2f}")
-    k[3].metric("Company subsidy", f"{month_meals[month] * min(subsidy, rate(month)):,.2f}")
     if table.empty:
-        st.info("No HOD meals or payments for this month.")
+        st.info("Add the HODs first (HOD List page).")
         return
     table = table.round(2)
-    total = {"HOD": "TOTAL", **table.drop(columns=["HOD", "Previous balance (+advance / -due)"]).sum().to_dict()}
+    sums = ["Meals", "Meal cost", "Company subsidy", "HOD payable", "Previous balance (+advance / -due)",
+            "Paid this month", "Due", "Advance"]
+    total = {"HOD": "TOTAL", "Designation": "", **{c: round(float(table[c].sum()), 2) for c in sums}}
     table = pd.concat([table, pd.DataFrame([total])], ignore_index=True)
-    st.dataframe(table, hide_index=True, use_container_width=True)
+    table["SL"], table["Meals"] = table["SL"].astype("Int64"), table["Meals"].astype(int)
+    money = {c: st.column_config.NumberColumn(format="%.2f") for c in sums[1:] + ["Meal rate"]}
+    st.dataframe(table, hide_index=True, use_container_width=True, column_config=money, height=38 + 35 * len(table))
     st.caption("Due = the HOD still has to pay. Advance = the HOD has paid more than needed (carried to the next month). "
                "HOD mess is not part of admin cost.")
     first, last = f"{month}-01", pd.Period(month).end_time.date().isoformat()
@@ -732,8 +844,10 @@ def hod_summary_page():
     with st.expander("Purchases and payments of the month"):
         st.dataframe(buys, hide_index=True, use_container_width=True)
         st.dataframe(got, hide_index=True, use_container_width=True)
-    st.download_button("Download Excel", excel({"HOD Summary": table, "Purchases": buys, "Payments": got, "Daily lunch": daily}),
-                       f"HOD_mess_{month}.xlsx", use_container_width=True)
+    month_title = pd.Period(month).strftime("%B %Y")
+    data = hod_account_excel(month_title, header, table.astype(object).where(table.notna(), None),
+                             {"Purchases": buys, "Payments": got, "Daily lunch": daily})
+    st.download_button("Download Excel", data, f"HOD_mess_{month}.xlsx", use_container_width=True)
 
 def dashboard_page():
     st.subheader(f"This month: {date.today():%B %Y}")
@@ -1457,7 +1571,7 @@ if role == "admin":
 menu["Food"] = food + [page("Food Report", food_report_page)]
 if can_edit:
     menu["Other Cost"] = [page("Stay and Other Cost", expense_page, ["Accommodation", "Guest House", "Others"])]
-menu["HOD Mess"] = ([page("HOD Meals", hod_meal_page), page("HOD Payments", hod_payment_page)] if can_edit else []) + [page("HOD Mess Summary", hod_summary_page)]
+menu["HOD Mess"] = [page("HOD List", hod_list_page)] + ([page("HOD Meals", hod_meal_page), page("HOD Payments", hod_payment_page)] if can_edit else []) + [page("HOD Mess Summary", hod_summary_page)]
 menu["Reports"] = [page("All Reports", report_page), page("Food Cost Details", report_page, "Food")]
 menu["Account"] = ([page("Setup", master_page)] if can_edit else []) + [page("Logout", logout_page)]
 if role == "admin" and not st.session_state.get("sal_posted"):
