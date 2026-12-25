@@ -1188,14 +1188,21 @@ def guest_pages(sb, role, fetch, brands):
                         st.markdown(f"**{title}**")
                         cols = st.columns(2)
                         for i, k in enumerate(keys):
-                            values[k] = cols[i % 2].number_input(RATE[k], step=1.0, format="%.2f", key=f"{k}{month}",
-                                                                 value=float(base.get(k) or 0))
+                            v = float(base.get(k) or 0)
+                            if k == "share":  # typed as a percentage, stored as a fraction
+                                values[k] = cols[i % 2].number_input("Buyer / QC share (%)", min_value=0.0, max_value=100.0, step=1.0,
+                                                                     format="%.1f", key=f"sharepct{month}",
+                                                                     value=v * 100 if v <= 1 else v) / 100
+                            else:
+                                values[k] = cols[i % 2].number_input(RATE[k], step=1.0, format="%.2f", key=f"{k}{month}", value=v)
                     if st.form_submit_button("Save settings", type="primary", use_container_width=True):
                         sb.table("adm_month_rate").upsert({"month": month, **values}, on_conflict="month").execute()
                         st.rerun()
         if not saved:
             st.caption("This month uses the same cost settings as the last month. Open Cost settings and press Save to change them.")
             saved = [{**base, "month": month}]
+        share = float(saved[0].get("share") or 0)
+        saved[0]["share"] = share / 100 if share > 1 else share  # an old value like 30 means 30%
         if extra and named:
             st.warning("This month has both guest meals and group meals. Make sure none is entered twice.")
         t, s, m = calculate(of("adm_guest_stay", month), extra + named, saved[0])
