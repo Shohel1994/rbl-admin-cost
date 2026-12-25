@@ -209,7 +209,7 @@ def recent_box(sub, key, limit=15):
         df = df[["id", "date", "Category", "item", "qty", "Rate", "amount", "note"]]
     df = df.rename(columns=str.title).rename(columns={"Note": "Remarks"})
     ev = st.dataframe(df, hide_index=True, use_container_width=True, on_select="rerun",
-                      selection_mode="multi-row", key=key, height=320 if limit > 20 else None,
+                      selection_mode="multi-row", key=key, **({"height": 320} if limit > 20 else {}),
                       column_config={"Id": None})
     if role == "admin" and ev.selection.rows and st.button("Delete selected entries", key=key + "del"):
         sb.table("adm_expenses").delete().in_("id", [int(rows[i]["id"]) for i in ev.selection.rows]).execute()
