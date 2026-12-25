@@ -357,42 +357,128 @@ def outside_food_page():
                 st.toast("Saved")
     recent_box("Outside Food", "orecent")
 
+SALARY_DAY = 7  # salary is posted on this day of every month
+
+def month_opts(back, fwd):
+    now = pd.Period(date.today(), "M")
+    return [str(p) for p in pd.period_range(now - back, now + fwd, freq="M")]
+
+def month_name(m):
+    return pd.Period(m).strftime("%B %Y")
+
+def salary_ids():
+    return [c["id"] for c in cats if c["khat"] == "Food" and c["is_salary"]]
+
+def post_salaries():
+    """Posts every missing month (up to this month) at the salary that applies to that month"""
+    rates = sb.table("adm_salary_rate").select("*").order("effective_from").order("id").execute().data
+    if not rates:
+        return 0
+    today = date.today()
+    last = pd.Period(today, "M") if today.day >= SALARY_DAY else pd.Period(today, "M") - 1
+    first = pd.Period(min(r["effective_from"] for r in rates), "M")
+    months = [str(p) for p in pd.period_range(first, last, freq="M")] if first <= last else []
+    day = f"-{SALARY_DAY:02d}"
+    existing = sb.table("adm_expenses").select("id,date,person,purpose").in_("category_id", salary_ids()) \
+        .like("purpose", "Salary 2%").execute().data
+    stale = [r["id"] for r in existing if not r["date"].endswith(day)]  # auto entries posted on another day
+    if stale:
+        sb.table("adm_expenses").delete().in_("id", stale).execute()
+    done = {(r["person"], r["purpose"]) for r in existing if r["id"] not in stale}
+    new = []
+    for slot in {r["slot"] for r in rates}:
+        mine = [r for r in rates if r["slot"] == slot]
+        for m in months:
+            known = [r for r in mine if r["effective_from"] <= m]
+            if known and float(known[-1]["amount"]) > 0 and (known[-1]["person"], f"Salary {m}") not in done:
+                r = known[-1]
+                new.append({"date": f"{m}{day}", "category_id": find_cat[("Food", r["sub"])], "amount": float(r["amount"]),
+                            "person": r["person"], "person_type": "Cook", "purpose": f"Salary {m}", "note": slot})
+    if new:
+        sb.table("adm_expenses").insert(new).execute()
+    return len(new)
+
+def slot_sub(slot):
+    low = slot.lower()
+    return "Asst. Cook Salary" if "asst" in low else "Cook Salary" if "cook" in low else "Helper Salary"
+
 def food_salary_page():
     st.subheader("Kitchen staff salary")
     if role != "admin":
-        st.info("Only admin can enter salary.")
+        st.info("Only admin can manage salary.")
         return
-    staff = [("Cook", "Cook Salary"), ("Asst. Cook", "Asst. Cook Salary"), ("Helper", "Helper Salary")]
-    if any(("Food", sub) not in find_cat for _, sub in staff):
-        st.error("Run food2.sql in Supabase first.")
+    try:
+        rates = sb.table("adm_salary_rate").select("*").order("effective_from").order("id").execute().data
+    except Exception:
+        st.error("Run food3.sql in Supabase first.")
         return
-    today = date.today()
-    months = [(pd.Timestamp(today) - pd.DateOffset(months=i)).strftime("%B %Y") for i in range(6)]
     cooks = [n for n in names("person") if ptype.get(n) == "Cook"]
-    with st.form("fsal", clear_on_submit=True):
+    def add_people(*people):
+        for p in people:
+            if p and p not in ptype:
+                sb.table("adm_master").insert({"kind": "person", "name": p, "type": "Cook"}).execute(); st.cache_data.clear()
+    this = str(pd.Period(date.today(), "M"))
+    if not rates:
+        st.info("Set the monthly salary once. It is posted automatically on the 7th of every month.")
+        with st.form("salsetup"):
+            start = st.selectbox("Start from month", month_opts(11, 0), index=11, format_func=month_name)
+            entries = []
+            for slot, amt in [("Cook", 40000.0), ("Helper 1", 16000.0), ("Helper 2", 16000.0)]:
+                c1, c2 = st.columns([2, 1])
+                who = c1.selectbox(slot, cooks, index=None, accept_new_options=True, placeholder="Select or type name", key=f"n{slot}")
+                entries.append((slot, who, c2.number_input("Monthly salary", value=amt, step=500.0, key=f"s{slot}")))
+            if st.form_submit_button("Save and start posting", type="primary", use_container_width=True):
+                if not all(e[1] for e in entries):
+                    st.error("Enter all names.")
+                else:
+                    add_people(*[e[1] for e in entries])
+                    sb.table("adm_salary_rate").insert([{"slot": sl, "sub": slot_sub(sl), "person": w, "amount": a, "effective_from": start}
+                                                        for sl, w, a in entries]).execute()
+                    st.toast(f"Posted {post_salaries()} salary entries")
+                    st.rerun()
+        return
+    now = {}
+    for r in rates:
+        if r["effective_from"] <= this:
+            now[r["slot"]] = r
+    table = pd.DataFrame([{"Staff": sl, "Name": r["person"], "Monthly salary": float(r["amount"]),
+                           "Since": month_name(r["effective_from"])} for sl, r in now.items()])
+    st.markdown("**Current monthly salary (posted automatically on the 7th)**")
+    st.dataframe(table, hide_index=True, use_container_width=True)
+    st.metric("Total per month (BDT)", f"{table['Monthly salary'].sum():,.2f}")
+    slots = list(dict.fromkeys(r["slot"] for r in rates))
+    with st.form("salchange", clear_on_submit=True):
+        st.markdown("**Change salary / staff**")
+        slot = st.selectbox("Staff", slots + ["+ New staff"])
+        new_slot = st.text_input("New staff title (only for + New staff, e.g. Asst. Cook, Helper 3)")
         c1, c2 = st.columns(2)
-        d = c1.date_input("Payment date", today, format="DD/MM/YYYY")
-        month = c2.selectbox("Salary month", months)
-        entries = []
-        for title, sub in staff:
-            a, b = st.columns([2, 1])
-            who = a.selectbox(title, cooks, index=None, accept_new_options=True, placeholder=f"Select {title}", key=f"w{sub}")
-            amt = b.number_input("Salary (BDT)", min_value=0.0, step=500.0, key=f"a{sub}")
-            entries.append((who, sub, amt))
-        if st.form_submit_button("Save salary", type="primary", use_container_width=True):
-            todo = [e for e in entries if e[0] and e[2] > 0]
-            for who, sub, amt in todo:
-                if who not in ptype:
-                    sb.table("adm_master").insert({"kind": "person", "name": who, "type": "Cook"}).execute(); st.cache_data.clear()
-            rows = [{"date": d.isoformat(), "category_id": find_cat[("Food", sub)], "amount": amt, "person": who,
-                     "person_type": "Cook", "purpose": f"Salary {month}"} for who, sub, amt in todo]
-            if rows:
-                sb.table("adm_expenses").insert(rows).execute()
-                st.toast(f"Saved {len(rows)} salary entries")
+        who = c1.selectbox("Name", cooks, index=None, accept_new_options=True, placeholder="Select or type name")
+        amount = c2.number_input("New monthly salary", min_value=0.0, step=500.0)
+        eff = st.selectbox("Effective from", month_opts(3, 6), index=3, format_func=month_name)
+        stop = st.checkbox("Stop salary from this month (staff left)")
+        if st.form_submit_button("Save change", type="primary", use_container_width=True):
+            title = new_slot.strip() if slot == "+ New staff" else slot
+            old = now.get(title, {})
+            person = who or old.get("person")
+            if not title or not person or (amount <= 0 and not stop):
+                st.error("Choose the staff, name and the new salary.")
             else:
-                st.error("Choose a person and enter an amount.")
-    for _, sub in staff:
-        recent_box(sub, f"srecent{sub}", 5)
+                add_people(person)
+                sb.table("adm_salary_rate").insert({"slot": title, "sub": slot_sub(title), "person": person,
+                                                    "amount": 0 if stop else amount, "effective_from": eff}).execute()
+                gone = [p for p in {old.get("person"), person} if p]
+                sb.table("adm_expenses").delete().in_("category_id", salary_ids()).in_("person", gone) \
+                    .gte("purpose", f"Salary {eff}").like("purpose", "Salary 2%").execute()
+                st.toast(f"Saved. {post_salaries()} entries posted")
+                st.rerun()
+    hist = sb.table("adm_expenses").select("purpose,person,amount,note").in_("category_id", salary_ids()) \
+        .like("purpose", "Salary 2%").order("purpose", desc=True).limit(60).execute().data
+    if hist:
+        h = pd.DataFrame(hist)
+        h["Month"] = h.purpose.str[7:].map(month_name)
+        st.markdown("**Posted salary history**")
+        st.dataframe(h[["Month", "note", "person", "amount"]].rename(columns={"note": "Staff", "person": "Name", "amount": "Amount"}),
+                     hide_index=True, use_container_width=True)
 
 def pdf_report(title, period, by_type, details, total):
     import re
@@ -1149,4 +1235,10 @@ if can_edit:
     menu["Other Cost"] = [page("Stay and Other Cost", expense_page, ["Accommodation", "Guest House", "Others"])]
 menu["Reports"] = [page("All Reports", report_page), page("Food Cost Details", report_page, "Food")]
 menu["Account"] = ([page("Setup", master_page)] if can_edit else []) + [page("Logout", logout_page)]
+if role == "admin" and not st.session_state.get("sal_posted"):
+    try:
+        post_salaries()
+    except Exception:
+        pass  # salary table not created yet
+    st.session_state.sal_posted = True
 st.navigation(menu, position="top").run()
